@@ -15,3 +15,7 @@ telemetry/.wrangler/
 
 # Local agent scratch — never commit
 .scratch/
+
+# esphome-tailcat
+.DS_Store
+/build/

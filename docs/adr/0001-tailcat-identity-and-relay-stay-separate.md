@@ -1,0 +1,3 @@
+# The Tailcat identity and relay stay separate from the tailnet
+
+The device's Tailcat identity has its own keys, made on the device, and its own relay in the Tailcat region. It never uses the tailnet's node key or the tailnet's relays. A shared key would put the tailnet node key in every Tailcat address, let a relay operator link the two, and change the Tailcat address whenever the tailnet rotates its key. Tailcat must also keep working when the tailnet does not (no route to the control server, an expired auth key, a node awaiting approval), because in a van the phone app is the way in when everything else has failed.
