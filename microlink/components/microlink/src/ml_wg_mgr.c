@@ -956,13 +956,16 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
 
     ml_peer_t *p = &ml->peers[idx];
     p->vpn_ip = update->vpn_ip;
-    /* esphome-tailcat: ml_relay_for_key reads key, kind and active from other tasks; they
-     * change together so a reused slot never sends one network's packet on the other's
-     * relay. No-op without Tailcat. */
+    /* esphome-tailcat: other tasks read key, kind and active (ml_relay_for_key and disco
+     * lookups). A slot taken over by another peer is inactive while it is refilled, and the
+     * key and kind change together under the lock, so it never pairs one peer's key with
+     * another's network or fields. The lock is a no-op without Tailcat. */
     ml_tailcat_keys_lock(ml);
+    if (p->active && (p->kind != update->kind || memcmp(p->public_key, update->public_key, 32) != 0)) {
+        p->active = false;
+    }
     memcpy(p->public_key, update->public_key, 32);
     p->kind = update->kind;
-    p->active = true;
     ml_tailcat_keys_unlock(ml);
     memcpy(p->disco_key, update->disco_key, 32);
     strncpy(p->hostname, update->hostname, sizeof(p->hostname) - 1);
@@ -1007,6 +1010,9 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     if (update->has_node_id) {
         p->node_id = update->node_id;
     }
+    ml_tailcat_keys_lock(ml);   /* esphome-tailcat: active last, once every field is set */
+    p->active = true;
+    ml_tailcat_keys_unlock(ml);
 
     char ip_str[16];
     microlink_ip_to_str(update->vpn_ip, ip_str);

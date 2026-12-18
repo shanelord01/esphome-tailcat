@@ -64,6 +64,7 @@ struct ml_tailcat {
     uint32_t next_id;
     bool identity_ok;                   /* the WireGuard device took the Tailcat key */
 
+    uint64_t last_restun_ms;            /* coord task, Tailcat alone only */
     SemaphoreHandle_t keys_lock;        /* ml->peers[] key, kind and active (ml_relay_for_key) */
 
     /* relay writer task only (ml_tailcat_relay_tick) */
@@ -74,7 +75,7 @@ struct ml_tailcat {
     uint64_t next_repair_try_ms;        /* a re-pair waiting on a running or failed map check */
     uint32_t region_gen;                /* address_gen the unreachable clock last restarted at */
     uint64_t last_note_preferred_ms;
-    uint64_t last_restun_ms;            /* Tailcat alone only */
+
 };
 
 void ml_tailcat_relay_tick(ml_relay_t *r);   /* Tailcat relay writer, each loop */

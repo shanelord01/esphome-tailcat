@@ -108,7 +108,10 @@ typedef struct {
      * The relay: tailcat_derp_host names a relay of your own (put in the address, no map).
      * Otherwise a region of https://tailcat.dev/derpmap.json is used: tailcat_region_id pins
      * one, and 0 picks the nearest by latency once, when the identity is made, and keeps it
-     * (as `tailcat genkey --fixed-region`). */
+     * (as `tailcat genkey --fixed-region`). Tailcat's relay connection always checks the
+     * relay's TLS certificate against the ESP-IDF bundle (derp_tls_verify is for the tailnet
+     * only), so an own relay needs a publicly trusted certificate. The map is fetched with
+     * esp_http_client, so the pick needs Wi-Fi or Ethernet, not the AT-socket modem path. */
     bool tailcat;
     const uint8_t (*tailcat_allow)[32];  /* allowed client node keys; required (none = no one) */
     uint8_t tailcat_allow_count;

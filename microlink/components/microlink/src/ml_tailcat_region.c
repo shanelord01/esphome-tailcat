@@ -41,7 +41,8 @@ static const char *TAG = "ml_tailcat";
 
 #define TC_MAP_URL            "https://tailcat.dev/derpmap.json"
 #define TC_MAP_MAX_BYTES      (64 * 1024)   /* PSRAM; the map was 1.4 KB in Dec 2026 */
-#define TC_MAP_TIMEOUT_MS     5000          /* per open/read: microlink_stop waits 15 s */
+#define TC_MAP_TIMEOUT_MS     3000          /* per connect/read */
+#define TC_MAP_DEADLINE_MS    9000          /* whole fetch after DNS: microlink_stop waits 15 s */
 #define TC_MAP_TASK_STACK     8192          /* TLS handshake; internal RAM (it writes NVS) */
 #define TC_MAP_RECHECK_MS     (6ULL * 3600 * 1000)
 #define TC_MAP_RETRY_MS       (60ULL * 1000)   /* no region yet and the fetch failed */
@@ -189,7 +190,7 @@ esp_err_t ml_tc_region_init(microlink_t *ml) {
 /* Fetches the map into regions[]. Returns the number of regions, or -1. Region `want`
  * (0: none), when the map has it, is always regions[0], however many regions the map has:
  * a map cut at `max` must never look as if `want` had left it. */
-static int tc_fetch_map(ml_derp_region_t *regions, int max, uint16_t want) {
+static int tc_fetch_map(microlink_t *ml, ml_derp_region_t *regions, int max, uint16_t want) {
     esp_http_client_config_t cfg = {
         .url = TC_MAP_URL,
         .crt_bundle_attach = esp_crt_bundle_attach,
@@ -202,7 +203,11 @@ static int tc_fetch_map(ml_derp_region_t *regions, int max, uint16_t want) {
 
     int count = -1;
     char *body = NULL;
+    /* The name lookup inside open has the resolver's own limit, as every DNS lookup of
+     * microlink does. Connect, TLS and each read have TC_MAP_TIMEOUT_MS, and the whole read
+     * stops at TC_MAP_DEADLINE_MS or as soon as the instance is stopping. */
     if (esp_http_client_open(client, 0) != ESP_OK) goto out;
+    uint64_t deadline = ml_get_time_ms() + TC_MAP_DEADLINE_MS;
     if (esp_http_client_fetch_headers(client) < 0) goto out;
     int status = esp_http_client_get_status_code(client);
     if (status != 200) {
@@ -213,6 +218,9 @@ static int tc_fetch_map(ml_derp_region_t *regions, int max, uint16_t want) {
     if (!body) goto out;
     int len = 0;
     for (;;) {
+        if (ml_get_time_ms() > deadline || (xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
+            goto out;
+        }
         int n = esp_http_client_read(client, body + len, TC_MAP_MAX_BYTES - len);
         if (n < 0) goto out;
         if (n == 0) break;
@@ -230,12 +238,12 @@ static int tc_fetch_map(ml_derp_region_t *regions, int max, uint16_t want) {
     if (cJSON_IsObject(regs) && max > 0) {
         count = 0;
         cJSON *obj;
-        if (want) {
+        if (want) {   /* upstream's parser decides the ID, in both passes alike */
             cJSON_ArrayForEach(obj, regs) {
-                cJSON *id = cJSON_IsObject(obj) ? cJSON_GetObjectItem(obj, "RegionID") : NULL;
-                if (cJSON_IsNumber(id) && id->valuedouble == (double)want) {
-                    ml_derp_region_from_json(&regions[0], obj);
-                    if (regions[0].region_id == want) count = 1;
+                if (!cJSON_IsObject(obj)) continue;
+                ml_derp_region_from_json(&regions[0], obj);
+                if (regions[0].region_id == want) {
+                    count = 1;
                     break;
                 }
             }
@@ -322,7 +330,7 @@ static void tc_map_task(void *arg) {
     uint16_t want = tc->pinned_region ? tc->pinned_region : cur;
 
     ml_derp_region_t *regions = ml_psram_calloc(ML_MAX_DERP_REGIONS, sizeof(*regions));
-    int n = regions ? tc_fetch_map(regions, ML_MAX_DERP_REGIONS, want) : -1;
+    int n = regions ? tc_fetch_map(ml, regions, ML_MAX_DERP_REGIONS, want) : -1;
     if (xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST) goto done;   /* stopping */
     if (n <= 0) {
         ESP_LOGW(TAG, "Tailcat map not available (%s)", n == 0 ? "no regions" : "fetch failed");
@@ -393,13 +401,14 @@ static void tc_spawn_map_task(microlink_t *ml) {
      * (A caller racing destroy itself is outside the API: stop the instance first.) */
     __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
     if (xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST) {
-        ml_task_exiting(ml);
+        /* tc last touched before the count drops: a stop may free it right after. */
         __atomic_store_n(&tc->map_running, false, __ATOMIC_SEQ_CST);
+        ml_task_exiting(ml);
         return;
     }
     if (xTaskCreate(tc_map_task, "ml_tc_map", TC_MAP_TASK_STACK, ml, 3, NULL) != pdPASS) {
-        ml_task_exiting(ml);
         __atomic_store_n(&tc->map_running, false, __ATOMIC_SEQ_CST);
+        ml_task_exiting(ml);
         ESP_LOGW(TAG, "Tailcat map task not started (out of memory)");
     }
 }
