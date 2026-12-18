@@ -108,20 +108,14 @@ def _validate_tailcat(config):
         if not config[CONF_AUTH_KEY]:
             raise cv.Invalid("auth_key is required (unless tailcat is set)")
         return config
-    tailnet = bool(config[CONF_AUTH_KEY])
-    if not tailnet:
-        if config.get(CONF_LOGIN_SERVER):
-            raise cv.Invalid("login_server is for the tailnet: set auth_key too, or remove it")
-        if CONF_DERP_REGION in config or config[CONF_NETCHECK_OVERRIDE]:
-            raise cv.Invalid(
-                "derp_region and netcheck_override are for the tailnet: set auth_key too, or remove them"
-            )
+    # Without auth_key the tailnet can still join later, with a key entered at run time (the
+    # auth_key text entity), so login_server, derp_region and netcheck_override are accepted.
     allow = config[CONF_TAILCAT][CONF_ALLOW]
     if len(set(allow)) != len(allow):
         raise cv.Invalid("tailcat allow: the same key is listed twice")
-    # One peer slot per allowed client is kept for Tailcat; with a tailnet at least one more
-    # is left for it.
-    limit = config[CONF_MAX_PEERS] - (1 if tailnet else 0)
+    # One peer slot per allowed client is kept for Tailcat, and at least one more is left for
+    # the tailnet, which can join later with a key entered at run time.
+    limit = config[CONF_MAX_PEERS] - 1
     if len(allow) > limit:
         raise cv.Invalid(
             f"tailcat allow: {len(allow)} keys but only {limit} peer slots for them; raise max_peers"

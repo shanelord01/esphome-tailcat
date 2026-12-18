@@ -233,6 +233,7 @@ class TailscaleComponent : public Component {
   std::atomic<bool> vpn_stopping_{false};
 
   // Reconnect state machine
+  uint32_t full_restart_timeout_ms_() const;  // esphome-tailcat
   enum ReconnectPhase : uint8_t { RECONNECT_IDLE, RECONNECT_REBIND, RECONNECT_FULL, RECONNECT_REBOOT };
   ReconnectPhase reconnect_phase_{RECONNECT_IDLE};
   uint32_t reconnect_start_ms_{0};

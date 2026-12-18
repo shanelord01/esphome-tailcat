@@ -35,6 +35,9 @@ static constexpr uint32_t STOP_TIMEOUT_MS = 30000;
 // instance first, and a reboot is the last resort, so it gets the most time.
 static constexpr uint32_t RECONNECT_REBIND_TIMEOUT_MS = 30000;
 static constexpr uint32_t RECONNECT_FULL_TIMEOUT_MS = 90000;
+// esphome-tailcat: Tailcat alone. A new identity fetches the map and measures every region before
+// it dials, and tailcat.dev may be slow, so the reboot rung waits longer.
+static constexpr uint32_t RECONNECT_FULL_TAILCAT_TIMEOUT_MS = 300000;
 // Consecutive out-of-memory tailnet-map fetches before the stack is restarted (#90).
 static constexpr uint8_t CTRL_NOMEM_RESTART_AFTER = 3;
 
@@ -546,9 +549,9 @@ void TailscaleComponent::loop() {
         if (this->is_connected()) {
           ESP_LOGI(TAG, "Reconnect: full restart succeeded");
           this->reconnect_phase_ = RECONNECT_IDLE;
-        } else if (elapsed > RECONNECT_FULL_TIMEOUT_MS) {
+        } else if (elapsed > this->full_restart_timeout_ms_()) {
           ESP_LOGE(TAG, "Reconnect: full restart failed after %us, rebooting device...",
-                   (unsigned) (RECONNECT_FULL_TIMEOUT_MS / 1000));
+                   (unsigned) (this->full_restart_timeout_ms_() / 1000));
           this->reconnect_phase_ = RECONNECT_REBOOT;
           App.safe_reboot();
         }
@@ -600,6 +603,12 @@ void TailscaleComponent::on_shutdown() {
     // The device is rebooting anyway, so cleanup is unnecessary.
     this->ml_ = nullptr;
   }
+}
+
+// esphome-tailcat: Tailcat alone gets the longer time (RECONNECT_FULL_TAILCAT_TIMEOUT_MS).
+uint32_t TailscaleComponent::full_restart_timeout_ms_() const {
+  const std::string &key = this->auth_key_overridden_ ? this->runtime_auth_key_ : this->auth_key_;
+  return this->tailcat_ && key.empty() ? RECONNECT_FULL_TAILCAT_TIMEOUT_MS : RECONNECT_FULL_TIMEOUT_MS;
 }
 
 bool TailscaleComponent::is_connected() const {

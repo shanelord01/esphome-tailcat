@@ -515,8 +515,12 @@ skip_bsd_socket:
 
     /* esphome-tailcat: Tailcat's relay tasks (nothing with Tailcat off). */
     if (ml_tailcat_start(ml) != ESP_OK) {
+        /* Only when a task cannot be made (no memory). A half-started Tailcat (writer without
+         * reader) must not stay up, so the whole start fails, as for any other task here, and
+         * the component retries with backoff. A heap too full for Tailcat's two stacks would not
+         * carry the tailnet's for long either. */
         ESP_LOGE(TAG, "Failed to start Tailcat");
-        if (!ml_tailnet_enabled(ml)) return ESP_FAIL;
+        return ESP_FAIL;
     }
 
     ret = xTaskCreatePinnedToCore(ml_coord_task, "ml_coord", ML_TASK_COORD_STACK,

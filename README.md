@@ -106,13 +106,13 @@ Tailcat server, alone or beside the tailnet when `auth_key` is set. It needs `ps
 
 | Option | Required | Default | What it does |
 | --- | --- | --- | --- |
-| `allow` | yes | | 1 to 16 client public keys, as `nodekey:<64 hex>` or bare hex. Only these clients get an answer. No key twice, and no more than `max_peers` (one fewer with a tailnet). |
+| `allow` | yes | | 1 to 16 client public keys, as `nodekey:<64 hex>` or bare hex. Only these clients get an answer. No key twice, and no more than `max_peers` minus one (one slot stays for the tailnet). |
 | `region_id` | no | | Pins a region of `https://tailcat.dev/derpmap.json`. Without it the device picks the nearest region once, when its keys are made, and keeps it. |
 | `derp_host` | no | | A relay of your own instead of the map: its host name (up to 63 characters), written into the address. It needs a publicly trusted TLS certificate. Not with `region_id`. |
 | `derp_ipv4` | no | | With `derp_host`: the relay's IPv4 address, written into the address for clients. |
 | `derp_port` | no | `443` | With `derp_host`: the relay's HTTPS port. |
 
-`login_server`, `derp_region` and `netcheck_override` are for the tailnet and need `auth_key`.
+`login_server`, `derp_region` and `netcheck_override` are for the tailnet. Without `auth_key` they apply once a key is entered at run time (the `auth_key` text entity).
 
 Entities for Tailcat:
 
