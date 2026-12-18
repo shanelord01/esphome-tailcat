@@ -30,6 +30,23 @@ to an upstream file:
 git diff <upstream release tag> -- components/tailscale microlink
 ```
 
+The hooks in upstream files, by file:
+
+| File | Hook |
+| --- | --- |
+| `components/tailscale/*` | The `tailcat:` block, the Tailcat entities, and passing the config to microlink. |
+| `microlink/.../CMakeLists.txt` | The Tailcat sources and `esp_http_client`. |
+| `include/microlink.h` | Tailcat config fields and the Tailcat status and action calls. |
+| `include/microlink_internal.h` | Peer kind, `ml_relay_t`, the relay tag on received packets, `ml->tc`, prototypes. |
+| `src/microlink.c` | Tailcat init, start, stop and deinit, rebind, and `microlink_send` matching tailnet peers. |
+| `src/ml_coord.c` | `ml_derp_region_from_json` (upstream's region parser, made callable), Tailcat alone instead of the coord loop, netmap sweeps that skip Tailcat peers. |
+| `src/ml_netcheck.c` | `ml_netcheck_pick_best_in` (upstream's netcheck over any region list). |
+| `src/ml_derp.c` | Parameterised by `ml_relay_t`, a per-relay tick, and two upstream fixes (relay EOF, writer teardown). |
+| `src/ml_wg_mgr.c` | Peer kinds, the meow handler, Tailcat identity and keys per peer, slot reservation, IPv6 on the netif. |
+| `components/wireguard_lwip/*` | A second local identity, and IPv6 through WireGuard. |
+
+Every hook carries an `esphome-tailcat:` comment.
+
 ## Taking a new upstream release
 
 ```sh

@@ -2584,7 +2584,11 @@ void ml_wg_mgr_task(void *arg) {
     memset(pending_probes, 0, sizeof(pending_probes));
 
     /* Load cached peers from NVS for fast boot */
-    int cached = ml_tailnet_enabled(ml) ? ml_peer_nvs_load_all(ml->peers, ML_MAX_PEERS) : 0;
+    /* esphome-tailcat: cached tailnet peers fill at most the slots add_peer would give them,
+     * leaving ml_tailcat_reserved_slots() free for Tailcat clients (0 without Tailcat). */
+    int cached = ml_tailnet_enabled(ml)
+                     ? ml_peer_nvs_load_all(ml->peers, ML_MAX_PEERS - ml_tailcat_reserved_slots(ml))
+                     : 0;
     if (cached > 0) {
         ml->peer_count = cached;
         ESP_LOGI(TAG, "Pre-loaded %d cached peers from NVS", cached);

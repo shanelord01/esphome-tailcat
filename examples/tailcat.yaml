@@ -1,5 +1,6 @@
 # Tailcat server on an ESP32-S3 with 8 MB octal PSRAM (for example a Freenove ESP32-S3-WROOM or an
 # ESP32-S3-DevKitC-1 N8R8). The device's web server is reachable through the tunnel on port 80.
+# Add an auth_key under tailscale: to join a tailnet as well: both run side by side.
 #
 # secrets.yaml needs:
 #   wifi_ssid: "..."
@@ -44,21 +45,32 @@ time:
 tailscale:
   hostname: tailcat-demo
   max_peers: 4
+  # auth_key: !secret tailscale_auth_key   # optional: join a tailnet too
   tailcat:
     allow:
       - !secret tailcat_client_key
-    # One relay from https://tailcat.dev/derpmap.json (region 302, San Francisco).
-    derp_host: tc302a.ipn.dev
-    derp_ipv4: 208.111.39.38
-    region_id: 302
+    # No relay given: the nearest region of https://tailcat.dev/derpmap.json is picked once
+    # and kept. region_id: 302 would pin one, derp_host your own relay.
 
 binary_sensor:
   - platform: tailscale
-    connected:
+    tailcat_connected:
       name: "Tailcat Relay Connected"
+
+text_sensor:
+  - platform: tailscale
+    tailcat_relay:
+      name: "Tailcat Relay"
+
+button:
+  - platform: tailscale
+    tailcat_repair:
+      name: "Tailcat Re-pair"
+    tailcat_forget_identity:
+      name: "Tailcat Reset Identity"
 
 switch:
   - platform: tailscale
     vpn_enabled:
-      name: "Tailcat Enabled"
+      name: "VPN Enabled"   # stops and starts both
       restore_mode: RESTORE_DEFAULT_ON

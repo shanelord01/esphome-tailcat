@@ -45,7 +45,18 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude \
    test/tailcat_wire_test.c src/ml_tailcat_wire.c -o /tmp/tailcat_wire_test && /tmp/tailcat_wire_test
 ```
 
-It prints `all passed`.
+The second WireGuard identity has its own test, with stubs for lwIP:
+
+```bash
+cd microlink/components/microlink
+W=components/wireguard_lwip/src
+cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare \
+   -Wno-unterminated-string-initialization -Itest/wg_stubs -I$W test/wg_identity_test.c \
+   $W/wireguard.c $W/crypto.c $W/crypto/refc/{blake2s,chacha20,chacha20poly1305,poly1305-donna,x25519}.c \
+   -o /tmp/wg_identity_test && /tmp/wg_identity_test
+```
+
+Each prints `all passed`.
 
 ## Test on a device
 
@@ -55,6 +66,9 @@ It prints `all passed`.
 4. `tailcat ping --until-direct <address>` reports `via <ip>:<port>` once the path is direct.
 5. A second client key that is not allowed (`tailcat genkey --client --key=other`, then
    `tailcat --key=other <address> 80`) should get no answer.
+6. With an `auth_key` as well: `tailscale ping <device>` and HTTP to its tailnet address still
+   work while a Tailcat client is connected.
+7. The re-pair button prints a new address that works, and the old one stops answering.
 
 Please include the results of these steps in a pull request that touches the network code.
 

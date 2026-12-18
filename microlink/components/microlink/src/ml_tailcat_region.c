@@ -3,7 +3,7 @@
  * BSD-3-Clause (the licence text is in licenses/tailcat-LICENSE at the repository root).
  *
  * esphome-tailcat: which relay region Tailcat uses, and what happens when it fails
- * (docs/adr/0003).
+ * (docs/adr/0004).
  *
  * Three ways to get a relay, from config:
  *  - tailcat_derp_host: a relay of your own. No map; the address embeds the relay.
@@ -282,7 +282,9 @@ static int tc_find_region(const ml_derp_region_t *regions, int n, uint16_t id) {
 
 /* PickBestRegion: lowest STUN latency (upstream netcheck), or a random usable region when
  * none answers, as the reference's ConnInfo.Expand. Never `exclude`. Returns an index. */
-static int tc_pick_region(microlink_t *ml, ml_derp_region_t *regions, int n, uint16_t exclude) {
+static int tc_pick_region(microlink_t *ml, ml_derp_region_t *regions, int n, uint16_t exclude,
+                          bool *measured) {
+    *measured = false;
     ml_derp_region_t *cand = ml_psram_calloc(n, sizeof(*cand));
     if (!cand) return -1;
     int m = 0;
@@ -294,6 +296,7 @@ static int tc_pick_region(microlink_t *ml, ml_derp_region_t *regions, int n, uin
     int idx = -1;
     if (m > 0) {
         uint16_t best = ml_netcheck_pick_best_in(ml, cand, m, NULL);
+        *measured = best != 0;
         if (best == 0) best = cand[esp_random() % (uint32_t)m].region_id;
         idx = tc_find_region(regions, n, best);
     }
@@ -361,10 +364,13 @@ static void tc_map_task(void *arg) {
             tc_apply_region(ml, &regions[pi], "(pinned)");
         }
     } else if (cur == 0 || ci < 0 || repair) {
-        const char *why = cur == 0 ? "picked by latency" : (ci < 0 ? "because the old one left the map"
-                                                                    : "on request");
-        int pi = tc_pick_region(ml, regions, n, cur);
+        bool measured = false;
+        int pi = tc_pick_region(ml, regions, n, cur, &measured);
         if (pi >= 0) {
+            char why[96];
+            snprintf(why, sizeof(why), "(%s%s)",
+                     cur == 0 ? "first pick" : (ci < 0 ? "the old region left the map" : "re-pair"),
+                     measured ? ", lowest latency" : ", at random: no latency measured");
             tc_apply_region(ml, &regions[pi], why);
         } else {
             ESP_LOGE(TAG, "Tailcat map has no usable region");
