@@ -4,7 +4,9 @@
  */
 #pragma once
 
+#include "microlink.h"
 #include "microlink_internal.h"
+#include "freertos/semphr.h"
 
 #define ML_TC_HOST_MAX    64
 #define ML_TC_ADDRESS_MAX 512
@@ -26,13 +28,23 @@ struct ml_tailcat {
     uint8_t disco_public[32];
     uint8_t psk[32];
     uint8_t ip6[16];                    /* our tunnel address, tcAddrForKey(wg_public) */
-    char *address;                      /* the "tc..." address (PSRAM); secret, never logged */
     uint8_t (*allow)[32];               /* own copy of config.tailcat_allow */
     uint8_t allow_count;
+    bool own_relay;                     /* config names the relay: no map, embedded address */
+    uint16_t pinned_region;             /* config pins a map region (0 = pick once and keep) */
+
+    /* Region and address. Written by init and the map task, read anywhere, under lock. */
+    SemaphoreHandle_t lock;
+    uint16_t region_id;                 /* 0: none yet, or own relay */
+    char region_code[8];
+    char host[ML_TC_HOST_MAX];          /* "" until a region is known */
+    char ipv4[16];
+    int port;
+    char *address;                      /* the "tc..." address (PSRAM); secret, never logged */
+    microlink_tailcat_region_state_t state;
+    volatile uint32_t address_gen;      /* bumped when the address changes */
 
     /* The relay: its own connection, queue, event group and tasks (see ml_relay_t). */
-    char host[ML_TC_HOST_MAX];
-    int port;
     ml_derp_conn_t conn;
     ml_relay_t relay;
     QueueHandle_t tx_queue;
@@ -40,18 +52,29 @@ struct ml_tailcat {
     TaskHandle_t tx_task;
     TaskHandle_t rx_task;
     bool started;
+    char conn_host[ML_TC_HOST_MAX];     /* relay writer task only: host of the current dial */
+
+    /* Map task (short-lived, at most one): fetch the map, check or pick the region. */
+    volatile bool map_running;
+    volatile bool req_repair;           /* set by microlink_tailcat_repair */
+    volatile bool unreachable_due;      /* not connected for an hour (set by the coord task) */
 
     /* wg_mgr task only */
     uint32_t next_id;
     bool identity_ok;                   /* the WireGuard device took the Tailcat key */
 
     /* coord task only */
-    bool requested;                     /* relay connect asked for (once) */
-    bool printed;
     bool connected;                     /* relay up, as last reported */
+    uint32_t printed_gen;               /* address_gen last printed (0 = never) */
+    uint64_t last_up_ms;                /* last time the relay was seen connected (or start) */
+    uint64_t next_map_check_ms;
     uint64_t last_note_preferred_ms;
     uint64_t last_restun_ms;            /* Tailcat alone only */
 };
+
+/* ml_tailcat_region.c */
+esp_err_t ml_tc_region_init(microlink_t *ml);                  /* from ml_tailcat_init */
+void ml_tc_region_tick(microlink_t *ml, uint64_t now, bool up); /* coord task */
 
 /* Hooks for ml_wg_mgr.c (wg_mgr task unless noted). */
 bool ml_tailcat_client_allowed(const microlink_t *ml, const uint8_t key[32]);

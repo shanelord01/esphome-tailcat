@@ -2312,7 +2312,13 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
 /* One region of a DERPMap into the next free ml->derp_regions[] slot. */
 static void derp_map_add_region(microlink_t *ml, cJSON *region_obj) {
     if (ml->derp_region_count >= ML_MAX_DERP_REGIONS) return;
-    ml_derp_region_t *r = &ml->derp_regions[ml->derp_region_count];
+    ml_derp_region_from_json(&ml->derp_regions[ml->derp_region_count], region_obj);
+    ml->derp_region_count++;
+}
+
+/* esphome-tailcat: one DERPMap region object into *r, so Tailcat's map (ml_tailcat.c) is
+ * read by the same parser. Was the body of derp_map_add_region. */
+void ml_derp_region_from_json(ml_derp_region_t *r, cJSON *region_obj) {
     memset(r, 0, sizeof(*r));
 
     cJSON *rid = cJSON_GetObjectItem(region_obj, "RegionID");
@@ -2380,8 +2386,6 @@ static void derp_map_add_region(microlink_t *ml, cJSON *region_obj) {
                  r->nodes[ni].derp_port ? r->nodes[ni].derp_port : 443,
                  r->nodes[ni].stun_only ? " stun-only" : "");
     }
-
-    ml->derp_region_count++;
 }
 
 /* After the last region: log, refresh the netcheck measurements and apply the

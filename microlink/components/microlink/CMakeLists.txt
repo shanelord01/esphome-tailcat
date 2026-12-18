@@ -20,6 +20,7 @@ set(SRCS
     "src/ml_config_httpd.c"
     "src/ml_tailcat.c"
     "src/ml_tailcat_wire.c"
+    "src/ml_tailcat_region.c"
 )
 
 set(REQUIRES
@@ -35,6 +36,7 @@ set(REQUIRES
     esp_driver_tsens
     esp_http_server
     esp-tls
+    esp_http_client
 )
 
 idf_component_register(

@@ -242,6 +242,12 @@ void TailscaleComponent::start_microlink_() {
   }
   s_vpn_stopping.store(false);
 
+  if (this->tailcat_forget_pending_) {
+    // esphome-tailcat: no instance runs now (the old one has stopped), so the keys can go.
+    this->tailcat_forget_pending_ = false;
+    microlink_tailcat_forget_identity();
+  }
+
   microlink_config_t config = {};
   const std::string &effective_key = this->auth_key_overridden_ ? this->runtime_auth_key_ : this->auth_key_;
   config.auth_key = effective_key.c_str();
@@ -270,7 +276,7 @@ void TailscaleComponent::start_microlink_() {
     config.tailcat_allow = reinterpret_cast<const uint8_t (*)[32]>(this->tailcat_allow_.data());
     config.tailcat_allow_count = static_cast<uint8_t>(this->tailcat_allow_.size() / 32);
     config.tailcat_region_id = this->tailcat_region_;
-    config.tailcat_derp_host = this->tailcat_host_.c_str();
+    config.tailcat_derp_host = this->tailcat_host_.empty() ? nullptr : this->tailcat_host_.c_str();
     config.tailcat_derp_ipv4 = this->tailcat_ipv4_.empty() ? nullptr : this->tailcat_ipv4_.c_str();
     config.tailcat_derp_port = this->tailcat_port_;
   }
@@ -568,8 +574,16 @@ void TailscaleComponent::dump_config() {
   }
   if (this->tailcat_) {
     // The address itself is printed on the serial console only (it holds the pre-shared key).
-    ESP_LOGCONFIG(TAG, "  Tailcat server: relay %s:%u, %u allowed client(s)", this->tailcat_host_.c_str(),
-                  (unsigned) this->tailcat_port_, (unsigned) (this->tailcat_allow_.size() / 32));
+    if (!this->tailcat_host_.empty()) {
+      ESP_LOGCONFIG(TAG, "  Tailcat server: own relay %s:%u, %u allowed client(s)", this->tailcat_host_.c_str(),
+                    (unsigned) this->tailcat_port_, (unsigned) (this->tailcat_allow_.size() / 32));
+    } else if (this->tailcat_region_ != 0) {
+      ESP_LOGCONFIG(TAG, "  Tailcat server: tailcat.dev region %u (pinned), %u allowed client(s)",
+                    (unsigned) this->tailcat_region_, (unsigned) (this->tailcat_allow_.size() / 32));
+    } else {
+      ESP_LOGCONFIG(TAG, "  Tailcat server: nearest tailcat.dev region, kept, %u allowed client(s)",
+                    (unsigned) (this->tailcat_allow_.size() / 32));
+    }
   }
   ESP_LOGCONFIG(TAG, "  DERP TLS Verify: %s", this->derp_tls_verify_ ? "on" : "off (private CA)");
   ESP_LOGCONFIG(TAG, "  Debug Log: switch-controlled (NVS-persisted)");
@@ -658,7 +672,7 @@ void TailscaleComponent::publish_state_() {
       (!this->connected_sensor_->has_state() || this->connected_sensor_->state != connected)) {
     this->connected_sensor_->publish_state(connected);
   }
-  if (this->tailcat_connected_sensor_ != nullptr) {   // esphome-tailcat
+  if (this->tailcat_connected_sensor_ != nullptr) {   // esphome-tailcat (relay state below too)
     bool tc = this->ml_ != nullptr && microlink_tailcat_connected(this->ml_);
     if (!this->tailcat_connected_sensor_->has_state() || this->tailcat_connected_sensor_->state != tc) {
       this->tailcat_connected_sensor_->publish_state(tc);
@@ -697,6 +711,25 @@ void TailscaleComponent::publish_state_() {
 #endif
 
 #ifdef USE_TEXT_SENSOR
+  if (this->tailcat_relay_sensor_ != nullptr) {  // esphome-tailcat
+    microlink_tailcat_status_t st;
+    std::string text;
+    if (this->ml_ != nullptr && microlink_tailcat_status(this->ml_, &st)) {
+      static const char *const NAMES[] = {"pending", "ok", "missing", "unreachable"};
+      text = (unsigned) st.state < 4 ? NAMES[st.state] : "unknown";
+      if (st.region_id != 0) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), " (region %u%s%s)", (unsigned) st.region_id, st.region_code[0] ? " " : "",
+                 st.region_code);
+        text += buf;
+      }
+    } else {
+      text = "off";
+    }
+    if (!this->tailcat_relay_sensor_->has_state() || this->tailcat_relay_sensor_->state != text) {
+      this->tailcat_relay_sensor_->publish_state(text);
+    }
+  }
   // Clear dynamic sensors when disconnected — publish empty + reset has_state_
   // so HA shows "Unknown" instead of blank.
   if (!connected) {
@@ -1062,6 +1095,33 @@ void TailscaleComponent::confirm_enable_rollback() {
   if (this->enable_rollback_pending_) {
     ESP_LOGI(TAG, "Tailscale enable/disable change confirmed, rollback cancelled");
     this->enable_rollback_pending_ = false;
+  }
+}
+
+// esphome-tailcat
+void TailscaleComponent::request_tailcat_repair() {
+  if (this->ml_ == nullptr || !this->tailcat_) {
+    ESP_LOGW(TAG, "Tailcat re-pair: Tailcat is not running");
+    return;
+  }
+  esp_err_t err = microlink_tailcat_repair(this->ml_);
+  if (err == ESP_ERR_NOT_SUPPORTED) {
+    ESP_LOGW(TAG, "Tailcat re-pair: the relay is fixed in the YAML (derp_host or region_id)");
+  } else if (err != ESP_OK) {
+    ESP_LOGW(TAG, "Tailcat re-pair failed (%d)", err);
+  } else {
+    ESP_LOGI(TAG, "Tailcat re-pair: picking another relay region");
+  }
+}
+
+void TailscaleComponent::request_tailcat_forget_identity() {
+  if (!this->tailcat_) return;
+  ESP_LOGW(TAG, "Tailcat identity reset: restarting with new keys (clients must pair again)");
+  this->tailcat_forget_pending_ = true;
+  if (this->ml_ != nullptr) {
+    this->detach_and_stop_instance_();
+    this->reconnect_phase_ = RECONNECT_FULL;
+    this->reconnect_start_ms_ = millis();
   }
 }
 

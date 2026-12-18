@@ -29,6 +29,8 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional("control_plane"): TS_SCHEMA,
         cv.Optional("login_server"): TS_SCHEMA,
         cv.Optional("auth_key_status"): TS_SCHEMA,
+        # esphome-tailcat: "ok", "pending", "missing" or "unreachable", with the region.
+        cv.Optional("tailcat_relay"): TS_SCHEMA,
     }
 )
 
@@ -51,6 +53,7 @@ async def to_code(config):
         ("control_plane", "set_control_plane_text_sensor"),
         ("login_server", "set_login_server_text_sensor"),
         ("auth_key_status", "set_auth_key_status_text_sensor"),
+        ("tailcat_relay", "set_tailcat_relay_text_sensor"),
     ]:
         if key not in config:
             continue

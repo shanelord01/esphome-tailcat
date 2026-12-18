@@ -876,6 +876,12 @@ esp_err_t ml_stun_send_probe_ipv6(microlink_t *ml, const uint8_t *server_ip6, ui
  * a STUN binding request in parallel, measures RTT, returns the
  * region_id with the lowest RTT. Returns 0 if nothing responded. */
 uint16_t ml_netcheck_pick_best_derp(microlink_t *ml);
+/* esphome-tailcat: ml_netcheck_pick_best_derp over any region list (rtt_ms may be NULL). */
+uint16_t ml_netcheck_pick_best_in(microlink_t *ml, const ml_derp_region_t *regions, int region_count,
+                                  uint16_t *rtt_ms);
+/* esphome-tailcat: one DERPMap region object into *r (ml_coord.c's parser). */
+struct cJSON;
+void ml_derp_region_from_json(ml_derp_region_t *r, struct cJSON *region_obj);
 
 /* Whether a region may be the home region: not marked Avoid by the control
  * plane and with at least one node that relays (not STUN-only). */

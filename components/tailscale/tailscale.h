@@ -59,6 +59,9 @@ class TailscaleComponent : public Component {
     this->tailcat_port_ = port;
     this->tailcat_region_ = region;
   }
+  // esphome-tailcat: move to another relay region (new address); new keys and address.
+  void request_tailcat_repair();
+  void request_tailcat_forget_identity();
   void add_tailcat_allow_key(const std::vector<uint8_t> &key) {
     if (key.size() == 32) this->tailcat_allow_.insert(this->tailcat_allow_.end(), key.begin(), key.end());
   }
@@ -130,6 +133,9 @@ class TailscaleComponent : public Component {
   void set_login_server_text_sensor(text_sensor::TextSensor *sensor) {
     this->login_server_sensor_ = sensor;
   }
+  void set_tailcat_relay_text_sensor(text_sensor::TextSensor *sensor) {  // esphome-tailcat
+    this->tailcat_relay_sensor_ = sensor;
+  }
   void set_auth_key_status_text_sensor(text_sensor::TextSensor *sensor) {
     this->auth_key_status_sensor_ = sensor;
   }
@@ -192,6 +198,7 @@ class TailscaleComponent : public Component {
   uint16_t tailcat_port_{443};
   uint16_t tailcat_region_{0};
   std::vector<uint8_t> tailcat_allow_;  // allowed client node keys, 32 bytes each
+  bool tailcat_forget_pending_{false};  // erase Tailcat's keys before the next start
 
   // Runtime
   microlink_t *ml_{nullptr};
@@ -268,6 +275,7 @@ class TailscaleComponent : public Component {
   text_sensor::TextSensor *control_plane_sensor_{nullptr};
   text_sensor::TextSensor *login_server_sensor_{nullptr};
   text_sensor::TextSensor *auth_key_status_sensor_{nullptr};
+  text_sensor::TextSensor *tailcat_relay_sensor_{nullptr};  // esphome-tailcat
 #endif
 #ifdef USE_SENSOR
   sensor::Sensor *peers_total_sensor_{nullptr};
@@ -294,6 +302,25 @@ class TailscaleReconnectButton : public button::Button, public Component {
 
  protected:
   void press_action() override { this->parent_->request_reconnect(); }
+  TailscaleComponent *parent_{nullptr};
+};
+
+// esphome-tailcat
+class TailcatRepairButton : public button::Button, public Component {
+ public:
+  void set_parent(TailscaleComponent *parent) { this->parent_ = parent; }
+
+ protected:
+  void press_action() override { this->parent_->request_tailcat_repair(); }
+  TailscaleComponent *parent_{nullptr};
+};
+
+class TailcatForgetIdentityButton : public button::Button, public Component {
+ public:
+  void set_parent(TailscaleComponent *parent) { this->parent_ = parent; }
+
+ protected:
+  void press_action() override { this->parent_->request_tailcat_forget_identity(); }
   TailscaleComponent *parent_{nullptr};
 };
 #endif

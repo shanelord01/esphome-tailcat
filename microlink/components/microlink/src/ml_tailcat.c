@@ -105,15 +105,6 @@ esp_err_t ml_tailcat_init(microlink_t *ml) {
         return ESP_ERR_NOT_SUPPORTED;
     }
 
-    if (!c->tailcat_derp_host || !c->tailcat_derp_host[0] ||
-        strlen(c->tailcat_derp_host) >= ML_TC_HOST_MAX) {
-        ESP_LOGE(TAG, "tailcat_derp_host missing or too long");
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (c->tailcat_derp_ipv4 && c->tailcat_derp_ipv4[0] && microlink_parse_ip(c->tailcat_derp_ipv4) == 0) {
-        ESP_LOGE(TAG, "tailcat_derp_ipv4 is not a dotted IPv4 address");
-        return ESP_ERR_INVALID_ARG;
-    }
     if (c->tailcat_allow_count > 0 && !c->tailcat_allow) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -137,35 +128,28 @@ esp_err_t ml_tailcat_init(microlink_t *ml) {
     tc_load_identity(tc);
     tc->next_id = 2;   /* as Tailcat: the server is 1, clients 2, 3, ... never reused */
 
-    strlcpy(tc->host, c->tailcat_derp_host, sizeof(tc->host));
-    tc->port = c->tailcat_derp_port ? c->tailcat_derp_port : 443;
     tc->tx_queue = xQueueCreate(ML_DERP_TX_QUEUE_DEPTH, sizeof(ml_derp_tx_item_t));
     tc->events = xEventGroupCreate();
     if (!tc->tx_queue || !tc->events) goto fail_mem;
     ml_relay_init(&tc->relay, ml, ML_RELAY_TAILCAT, &tc->conn, tc->tx_queue, tc->events,
                   tc->wg_public, tc->wg_private);
 
-    /* The address: node key, disco key, pre-shared key and the relay. */
-    tc->address = ml_psram_malloc(ML_TC_ADDRESS_MAX);
-    if (!tc->address) goto fail_mem;
-    ml_tc_derp_node_t node = {
-        .host = tc->host,
-        .ipv4 = (c->tailcat_derp_ipv4 && c->tailcat_derp_ipv4[0]) ? c->tailcat_derp_ipv4 : NULL,
-        .ipv6 = NULL,
-        .derp_port = (tc->port == 443) ? 0 : (uint16_t)tc->port,
-        .stun_port = 0,
-    };
-    ml_tc_conn_info_t ci = { .psk = tc->psk, .node = &node, .region_id = 0 };
-    memcpy(ci.server_public, tc->wg_public, 32);
-    memcpy(ci.disco_public, tc->disco_public, 32);
-    if (ml_tc_encode_address(&ci, tc->address, ML_TC_ADDRESS_MAX) == 0) {
-        ESP_LOGE(TAG, "Could not encode the Tailcat address");
+    /* The relay region and the address (ml_tailcat_region.c). */
+    esp_err_t err = ml_tc_region_init(ml);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Tailcat relay setup failed (%s)", esp_err_to_name(err));
         ml_tailcat_deinit(ml);
-        return ESP_FAIL;
+        return err;
     }
 
-    ESP_LOGI(TAG, "Tailcat server: relay %s, %u allowed client(s)%s", tc->host,
-             (unsigned)tc->allow_count, ml_tailnet_enabled(ml) ? ", beside the tailnet" : "");
+    if (tc->own_relay) {
+        ESP_LOGI(TAG, "Tailcat server: relay %s, %u allowed client(s)%s", tc->host,
+                 (unsigned)tc->allow_count, ml_tailnet_enabled(ml) ? ", beside the tailnet" : "");
+    } else {
+        ESP_LOGI(TAG, "Tailcat server: tailcat.dev region %u%s, %u allowed client(s)%s",
+                 (unsigned)tc->region_id, tc->region_id ? "" : " (to be picked)",
+                 (unsigned)tc->allow_count, ml_tailnet_enabled(ml) ? ", beside the tailnet" : "");
+    }
     return ESP_OK;
 
 fail_mem:
@@ -188,6 +172,12 @@ esp_err_t ml_tailcat_start(microlink_t *ml) {
         return ESP_FAIL;   /* the writer exits on the shutdown bit like every other task */
     }
     __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
+    /* With a region already known the relay can dial now; otherwise the map task asks once it
+     * has picked one. */
+    xSemaphoreTake(tc->lock, portMAX_DELAY);
+    bool ready = tc->host[0] != '\0';
+    xSemaphoreGive(tc->lock);
+    if (ready) xEventGroupSetBits(tc->events, ML_EVT_DERP_CONNECT_REQ);
     return ESP_OK;
 }
 
@@ -204,6 +194,7 @@ void ml_tailcat_deinit(microlink_t *ml) {
         ml_relay_free_saved_session(&tc->relay);
     }
     if (tc->tx_queue) vQueueDelete(tc->tx_queue);
+    if (tc->lock) vSemaphoreDelete(tc->lock);
     if (tc->events) vEventGroupDelete(tc->events);
     if (tc->address) {
         memset(tc->address, 0, ML_TC_ADDRESS_MAX);
@@ -217,9 +208,15 @@ void ml_tailcat_deinit(microlink_t *ml) {
 
 size_t microlink_tailcat_address(const microlink_t *ml, char *out, size_t out_len) {
     if (!ml || !out || out_len == 0 || !ml->tc || !ml->tc->address) return 0;
-    size_t n = strlen(ml->tc->address);
-    if (n + 1 > out_len) return 0;
-    memcpy(out, ml->tc->address, n + 1);
+    struct ml_tailcat *tc = ml->tc;
+    xSemaphoreTake(tc->lock, portMAX_DELAY);
+    size_t n = strlen(tc->address);
+    if (n == 0 || n + 1 > out_len) {
+        n = 0;
+    } else {
+        memcpy(out, tc->address, n + 1);
+    }
+    xSemaphoreGive(tc->lock);
     return n;
 }
 
@@ -233,10 +230,18 @@ bool microlink_tailcat_connected(const microlink_t *ml) {
 
 bool ml_tailcat_relay_target(ml_relay_t *r, const char **host, int *port) {
     struct ml_tailcat *tc = r->ml->tc;
-    if (!tc || r != &tc->relay || !tc->host[0]) return false;
-    *host = tc->host;
-    *port = tc->port;
-    return true;
+    if (!tc || r != &tc->relay) return false;
+    /* Copied under the lock into a buffer only this (the relay writer) task uses: the map
+     * task may move the region while the connect runs. */
+    xSemaphoreTake(tc->lock, portMAX_DELAY);
+    bool ok = tc->host[0] != '\0';
+    if (ok) {
+        strlcpy(tc->conn_host, tc->host, sizeof(tc->conn_host));
+        *port = tc->port;
+    }
+    xSemaphoreGive(tc->lock);
+    if (ok) *host = tc->conn_host;
+    return ok;
 }
 
 /* A Tailcat client's packets go on the Tailcat relay, everything else on the tailnet's.
@@ -322,10 +327,12 @@ struct netif *lwip_hook_ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
  * Coord task
  * ------------------------------------------------------------------------- */
 
-static void tc_print_address(const struct ml_tailcat *tc) {
+static void tc_print_address(struct ml_tailcat *tc) {
     /* Serial console only (the ESP-IDF console), not ESP_LOG: logger output also reaches
      * the web server's log stream and the API. The address is the key to the unit. */
+    xSemaphoreTake(tc->lock, portMAX_DELAY);
     printf("\n[tailcat] address: %s\n[tailcat] tunnel: ", tc->address);
+    xSemaphoreGive(tc->lock);
     for (int i = 0; i < 16; i += 2) {
         printf("%02x%02x%s", tc->ip6[i], tc->ip6[i + 1], i < 14 ? ":" : "\n");
     }
@@ -346,26 +353,25 @@ void ml_tailcat_coord_tick(microlink_t *ml) {
     if (!tc) return;
     uint64_t now = ml_get_time_ms();
 
-    /* Ask once: from then on the relay's writer task reconnects by itself (derp_wanted). */
-    if (!tc->requested) {
-        tc->requested = true;
-        xEventGroupSetBits(tc->events, ML_EVT_DERP_CONNECT_REQ);
-    }
-
+    /* The relay is asked to connect by ml_tailcat_start or the map task; from then on its
+     * writer task reconnects by itself (derp_wanted). */
     bool up = tc->conn.connected;
     if (up != tc->connected) {
         tc->connected = up;
         if (up) {
             ESP_LOGI(TAG, "Tailcat relay connected");
             tc->last_note_preferred_ms = now;   /* the connect sent one */
-            if (!tc->printed) {
-                tc->printed = true;
-                tc_print_address(tc);
-            }
         } else {
             ESP_LOGW(TAG, "Tailcat relay connection lost; reconnecting");
         }
     }
+    /* Print the address once the relay is up, and again whenever it changes (a new region). */
+    uint32_t gen = __atomic_load_n(&tc->address_gen, __ATOMIC_SEQ_CST);
+    if (up && gen != tc->printed_gen) {
+        tc->printed_gen = gen;
+        tc_print_address(tc);
+    }
+    ml_tc_region_tick(ml, now, up);
     /* NotePreferred every 60 s, as the tailnet coord path does for its relay. */
     if (up && now - tc->last_note_preferred_ms > TC_NOTE_PREFERRED_MS) {
         tc_note_preferred(tc);

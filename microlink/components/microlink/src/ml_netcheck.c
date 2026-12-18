@@ -173,6 +173,15 @@ static void drain_replies(microlink_t *ml, int sock, struct nc_probe *probes, in
 
 uint16_t ml_netcheck_pick_best_derp(microlink_t *ml) {
     if (!ml || ml->derp_region_count == 0) return 0;
+    for (int i = 0; i < ML_MAX_DERP_REGIONS; i++) ml->derp_rtt_ms[i] = 0;
+    return ml_netcheck_pick_best_in(ml, ml->derp_regions, ml->derp_region_count, ml->derp_rtt_ms);
+}
+
+/* esphome-tailcat: the same measurement over any region list (Tailcat's map). rtt_ms, when
+ * not NULL, gets one entry per region as ml->derp_rtt_ms does. */
+uint16_t ml_netcheck_pick_best_in(microlink_t *ml, const ml_derp_region_t *regions_in, int region_count,
+                                  uint16_t *rtt_ms) {
+    if (!ml || !regions_in || region_count <= 0) return 0;
 
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) {
@@ -212,11 +221,10 @@ uint16_t ml_netcheck_pick_best_derp(microlink_t *ml) {
     struct nc_probe probes[NETCHECK_MAX_PROBES];
     int probe_count = 0;
 
-    int regions = ml->derp_region_count < NETCHECK_MAX_PROBES ?
-                  ml->derp_region_count : NETCHECK_MAX_PROBES;
+    int regions = region_count < NETCHECK_MAX_PROBES ? region_count : NETCHECK_MAX_PROBES;
     for (int i = 0; i < regions; i++) {
         if (netcheck_stop_requested(ml)) break;
-        ml_derp_region_t *r = &ml->derp_regions[i];
+        const ml_derp_region_t *r = &regions_in[i];
         if (r->region_id == 0) continue;
         const char *host = NULL;
         uint16_t stun_port = 3478;
@@ -329,16 +337,16 @@ uint16_t ml_netcheck_pick_best_derp(microlink_t *ml) {
 
     /* Store per-region RTTs in ml->derp_rtt_ms aligned with derp_regions[].
      * Clear first so a region with no response shows 0 in the snapshot. */
-    for (int i = 0; i < ML_MAX_DERP_REGIONS; i++) ml->derp_rtt_ms[i] = 0;
+    if (rtt_ms) for (int i = 0; i < region_count; i++) rtt_ms[i] = 0;
     for (int i = 0; i < probe_count; i++) {
         if (!probes[i].got_response) continue;
-        for (int r = 0; r < ml->derp_region_count; r++) {
-            if (ml->derp_regions[r].region_id == probes[i].region_id) {
+        for (int r = 0; r < region_count; r++) {
+            if (regions_in[r].region_id == probes[i].region_id) {
                 /* 0 means "no answer": a relay on the same LAN answers in
                  * under a millisecond and still has to count as measured. */
                 uint32_t ms = probes[i].rtt_us / 1000;
-                ml->derp_rtt_ms[r] = ms > 0xFFFF ? 0xFFFF : (ms == 0 ? 1 : (uint16_t)ms);
-                if (probes[i].rtt_us < best_rtt && ml_netcheck_region_can_be_home(&ml->derp_regions[r])) {
+                if (rtt_ms) rtt_ms[r] = ms > 0xFFFF ? 0xFFFF : (ms == 0 ? 1 : (uint16_t)ms);
+                if (probes[i].rtt_us < best_rtt && ml_netcheck_region_can_be_home(&regions_in[r])) {
                     best_rtt = probes[i].rtt_us;
                     best_region = probes[i].region_id;
                 }

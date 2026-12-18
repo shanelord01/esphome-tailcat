@@ -82,13 +82,24 @@ TAILCAT_SCHEMA = cv.Schema(
     {
         # Client node keys allowed to connect. Required: an empty list would let no one in.
         cv.Required(CONF_ALLOW): cv.All(cv.ensure_list(_tailcat_key), cv.Length(min=1, max=16)),
-        cv.Required(CONF_DERP_HOST): _host_name,
-        cv.Optional(CONF_DERP_IPV4, default=""): cv.Any(cv.one_of(""), cv.ipv4address),
-        cv.Optional(CONF_DERP_PORT, default=443): cv.port,
-        # Local label for the relay; never on the wire for an embedded relay.
-        cv.Optional(CONF_REGION_ID, default=900): cv.int_range(min=1, max=65535),
+        # The relay. Leave all of these out to use the nearest region of
+        # https://tailcat.dev/derpmap.json, picked once when the identity is made and kept.
+        # region_id pins a region of that map instead. derp_host names a relay of your own
+        # (no map; the address embeds it).
+        cv.Optional(CONF_REGION_ID): cv.int_range(min=1, max=65535),
+        cv.Optional(CONF_DERP_HOST): _host_name,
+        cv.Optional(CONF_DERP_IPV4): cv.ipv4address,
+        cv.Optional(CONF_DERP_PORT): cv.port,
     }
 )
+
+
+def _validate_tailcat_relay(tc):
+    if CONF_DERP_HOST in tc and CONF_REGION_ID in tc:
+        raise cv.Invalid("tailcat: set derp_host (own relay) or region_id (tailcat.dev region), not both")
+    if CONF_DERP_HOST not in tc and (CONF_DERP_IPV4 in tc or CONF_DERP_PORT in tc):
+        raise cv.Invalid("tailcat: derp_ipv4 and derp_port go with derp_host")
+    return tc
 
 
 def _validate_tailcat(config):
@@ -173,7 +184,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_DERP_REGION): cv.int_range(min=1, max=65535),
             # esphome-tailcat: a Tailcat server, beside the tailnet when auth_key is set and
             # alone when it is not (see UPSTREAM.md).
-            cv.Optional(CONF_TAILCAT): TAILCAT_SCHEMA,
+            cv.Optional(CONF_TAILCAT): cv.All(TAILCAT_SCHEMA, _validate_tailcat_relay),
         }
     ),
     _validate_derp_choice,
@@ -204,8 +215,12 @@ async def to_code(config):
 
     if CONF_TAILCAT in config:
         tc = config[CONF_TAILCAT]
-        ipv4 = str(tc[CONF_DERP_IPV4]) if tc[CONF_DERP_IPV4] else ""
-        cg.add(var.set_tailcat_relay(tc[CONF_DERP_HOST], ipv4, tc[CONF_DERP_PORT], tc[CONF_REGION_ID]))
+        ipv4 = str(tc[CONF_DERP_IPV4]) if CONF_DERP_IPV4 in tc else ""
+        cg.add(
+            var.set_tailcat_relay(
+                tc.get(CONF_DERP_HOST, ""), ipv4, tc.get(CONF_DERP_PORT, 443), tc.get(CONF_REGION_ID, 0)
+            )
+        )
         for key in tc[CONF_ALLOW]:
             cg.add(var.add_tailcat_allow_key(list(bytes.fromhex(key))))
         # Replies to clients (fd7a:115c:a1e0::/48, a different /64 each) need the IPv6 route hook
