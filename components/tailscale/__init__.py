@@ -27,6 +27,10 @@ def _validate_network(config):
             "The tailscale component requires either 'wifi:' or 'ethernet:' "
             "to be configured. Add one of them to your YAML."
         )
+    # esphome-tailcat: Tailcat's second relay connection and identity need PSRAM.
+    tailscale_conf = full.get("tailscale")
+    if isinstance(tailscale_conf, dict) and CONF_TAILCAT in tailscale_conf and "psram" not in full:
+        raise cv.Invalid("tailcat needs a board with PSRAM: add 'psram:' or remove 'tailcat:'")
     return config
 
 
@@ -88,20 +92,29 @@ TAILCAT_SCHEMA = cv.Schema(
 
 
 def _validate_tailcat(config):
+    """Tailcat runs beside the tailnet (auth_key set) or alone (no auth_key)."""
     if CONF_TAILCAT not in config:
         if not config[CONF_AUTH_KEY]:
             raise cv.Invalid("auth_key is required (unless tailcat is set)")
         return config
-    for other in (CONF_LOGIN_SERVER, CONF_AUTH_KEY):
-        if config.get(other):
-            raise cv.Invalid(f"tailcat runs without a control plane: remove {other}")
-    if CONF_DERP_REGION in config or config[CONF_NETCHECK_OVERRIDE]:
-        raise cv.Invalid("tailcat uses its own relay: remove derp_region and netcheck_override")
+    tailnet = bool(config[CONF_AUTH_KEY])
+    if not tailnet:
+        if config.get(CONF_LOGIN_SERVER):
+            raise cv.Invalid("login_server is for the tailnet: set auth_key too, or remove it")
+        if CONF_DERP_REGION in config or config[CONF_NETCHECK_OVERRIDE]:
+            raise cv.Invalid(
+                "derp_region and netcheck_override are for the tailnet: set auth_key too, or remove them"
+            )
     allow = config[CONF_TAILCAT][CONF_ALLOW]
     if len(set(allow)) != len(allow):
         raise cv.Invalid("tailcat allow: the same key is listed twice")
-    if len(allow) > config[CONF_MAX_PEERS]:
-        raise cv.Invalid("tailcat allow: more keys than max_peers, so some clients could never connect")
+    # One peer slot per allowed client is kept for Tailcat; with a tailnet at least one more
+    # is left for it.
+    limit = config[CONF_MAX_PEERS] - (1 if tailnet else 0)
+    if len(allow) > limit:
+        raise cv.Invalid(
+            f"tailcat allow: {len(allow)} keys but only {limit} peer slots for them; raise max_peers"
+        )
     return config
 
 
@@ -158,7 +171,8 @@ CONFIG_SCHEMA = cv.All(
             # the built-in default (4, Frankfurt). A region the tailnet's DERP map
             # does not have falls back to one it has. See the README.
             cv.Optional(CONF_DERP_REGION): cv.int_range(min=1, max=65535),
-            # esphome-tailcat: Tailcat server mode instead of Tailscale (see UPSTREAM.md).
+            # esphome-tailcat: a Tailcat server, beside the tailnet when auth_key is set and
+            # alone when it is not (see UPSTREAM.md).
             cv.Optional(CONF_TAILCAT): TAILCAT_SCHEMA,
         }
     ),

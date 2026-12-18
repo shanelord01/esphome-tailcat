@@ -97,13 +97,13 @@ typedef struct {
      * MapRequest.Hostinfo.NetInfo.PreferredDERP so peers know our home. */
     uint16_t preferred_derp_region;
 
-    /* esphome-tailcat: Tailcat server mode (https://github.com/tailscale/tailcat, wire
-     * format of v0.8.0). No control plane: the unit keeps a node key and a WireGuard pre-shared
-     * key in NVS, connects to the one DERP relay given here and prints its "tc..." address on
-     * the serial console. A client that holds the address sends a "meow" over the relay, is
-     * added as a WireGuard and disco peer (only if its node key is in tailcat_allow), and then
-     * reaches the unit's own services over IPv6. auth_key, ctrl_host and the DERP region
-     * settings above are not used in this mode. See src/ml_tailcat.c. */
+    /* esphome-tailcat: Tailcat server (https://github.com/tailscale/tailcat, wire format of
+     * v0.8.0), alone or beside the tailnet. Tailcat has its own node key, disco key and
+     * WireGuard pre-shared key in NVS, connects to the relay given here with that key, and
+     * prints its "tc..." address on the serial console. A client that holds the address sends
+     * a "meow" over the relay, is added as a peer (only if its node key is in tailcat_allow),
+     * and then reaches the unit's own services over IPv6. With an auth_key the tailnet runs
+     * too, as without Tailcat; with none Tailcat runs alone. See src/ml_tailcat.c. */
     bool tailcat;
     const uint8_t (*tailcat_allow)[32];  /* allowed client node keys; required (none = no one) */
     uint8_t tailcat_allow_count;
@@ -242,11 +242,13 @@ bool microlink_is_connected(const microlink_t *ml);
  */
 uint32_t microlink_get_vpn_ip(const microlink_t *ml);
 
-/* esphome-tailcat: Tailcat mode only. Copies the unit's "tc..." address into out
+/* esphome-tailcat: Tailcat on only. Copies the unit's "tc..." address into out
  * (NUL-terminated) and returns its length, or 0 before it is known or if out is too small
  * (512 bytes is enough). The address contains the WireGuard pre-shared key: it is the
  * capability to connect, so treat it as a secret (no logs that leave the unit). */
 size_t microlink_tailcat_address(const microlink_t *ml, char *out, size_t out_len);
+/* esphome-tailcat: true while the Tailcat relay is connected (false with Tailcat off). */
+bool microlink_tailcat_connected(const microlink_t *ml);
 
 /**
  * @brief Get the node/auth key expiry time.

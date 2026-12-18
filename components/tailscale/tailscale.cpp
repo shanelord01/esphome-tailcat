@@ -264,7 +264,8 @@ void TailscaleComponent::start_microlink_() {
   }
   config.ipn_version = this->ipn_version_.empty() ? nullptr : this->ipn_version_.c_str();
   if (this->tailcat_) {
-    config.auth_key = nullptr;
+    // esphome-tailcat: with an auth key the tailnet runs too; without one Tailcat runs alone.
+    if (effective_key.empty()) config.auth_key = nullptr;
     config.tailcat = true;
     config.tailcat_allow = reinterpret_cast<const uint8_t (*)[32]>(this->tailcat_allow_.data());
     config.tailcat_allow_count = static_cast<uint8_t>(this->tailcat_allow_.size() / 32);
@@ -656,6 +657,12 @@ void TailscaleComponent::publish_state_() {
   if (this->connected_sensor_ != nullptr &&
       (!this->connected_sensor_->has_state() || this->connected_sensor_->state != connected)) {
     this->connected_sensor_->publish_state(connected);
+  }
+  if (this->tailcat_connected_sensor_ != nullptr) {   // esphome-tailcat
+    bool tc = this->ml_ != nullptr && microlink_tailcat_connected(this->ml_);
+    if (!this->tailcat_connected_sensor_->has_state() || this->tailcat_connected_sensor_->state != tc) {
+      this->tailcat_connected_sensor_->publish_state(tc);
+    }
   }
   if (!connected && this->key_expiry_warning_sensor_ != nullptr && this->key_expiry_warning_sensor_->has_state()) {
     this->key_expiry_warning_sensor_->invalidate_state();
@@ -1067,9 +1074,11 @@ void TailscaleComponent::request_reconnect() {
     ESP_LOGW(TAG, "Cannot reconnect: microlink not initialized");
     return;
   }
-  if (this->tailcat_) {
-    // esphome-tailcat: microlink_rebind restarts the control-plane client, which Tailcat mode
-    // does not run. A new instance reconnects to the relay (same keys, same address).
+  const std::string &effective_key = this->auth_key_overridden_ ? this->runtime_auth_key_ : this->auth_key_;
+  if (this->tailcat_ && effective_key.empty()) {
+    // esphome-tailcat: microlink_rebind restarts the control-plane client, which Tailcat alone
+    // does not run. A new instance reconnects to the relay (same keys, same address). With a
+    // tailnet, rebind below reconnects the tailnet; Tailcat's relay reconnects by itself.
     ESP_LOGI(TAG, "Reconnect requested: restarting the Tailcat instance");
     this->detach_and_stop_instance_();
     this->reconnect_phase_ = RECONNECT_FULL;

@@ -395,11 +395,17 @@ microlink_t *microlink_init(const microlink_config_t *config) {
         return NULL;
     }
 
-    /* esphome-tailcat: Tailcat mode: pre-shared key, allow list, relay and address. */
+    /* esphome-tailcat: the tailnet relay (see ml_relay_t), then Tailcat's own keys, relay and
+     * address. A Tailcat failure leaves the tailnet running (ml->tc stays NULL); without a
+     * tailnet there is nothing left to run. */
+    ml_relay_init(&ml->derp_relay, ml, ML_RELAY_TAILNET, &ml->derp, ml->derp_tx_queue,
+                  ml->events, ml->wg_public_key, ml->wg_private_key);
     if (ml->config.tailcat && ml_tailcat_init(ml) != ESP_OK) {
         ESP_LOGE(TAG, "Tailcat setup failed");
-        microlink_destroy(ml);
-        return NULL;
+        if (!ml_tailnet_enabled(ml)) {
+            microlink_destroy(ml);
+            return NULL;
+        }
     }
 
     ESP_LOGI(TAG, "MicroLink v2 initialized (max_peers=%d)", ml->config.max_peers);
@@ -507,6 +513,12 @@ skip_bsd_socket:
     }
     __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
 
+    /* esphome-tailcat: Tailcat's relay tasks (nothing with Tailcat off). */
+    if (ml_tailcat_start(ml) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start Tailcat");
+        if (!ml_tailnet_enabled(ml)) return ESP_FAIL;
+    }
+
     ret = xTaskCreatePinnedToCore(ml_coord_task, "ml_coord", ML_TASK_COORD_STACK,
                                    ml, ML_TASK_COORD_PRIO, &ml->coord_task, ML_TASK_COORD_CORE);
     if (ret != pdPASS) {
@@ -557,6 +569,7 @@ esp_err_t microlink_stop(microlink_t *ml) {
      * without invalidating the fd, so each task still closes its own socket
      * in its normal error path and there is no double-close / fd-reuse race. */
     if (ml->derp.sockfd >= 0) shutdown(ml->derp.sockfd, SHUT_RDWR);
+    ml_tailcat_stop(ml);   /* esphome-tailcat: the same for its relay socket */
     if (ml->coord_sock >= 0)  shutdown(ml->coord_sock,  SHUT_RDWR);
     /* TLS control-plane connection: coord_sock is -1 and the fd lives inside
      * the esp_tls handle — shut that down too so a blocked esp_tls_conn_read

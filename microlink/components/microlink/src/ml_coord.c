@@ -2069,6 +2069,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
         int swept = 0;
         for (int i = 0; i < ML_MAX_PEERS; i++) {
             if (!ml->peers[i].active) continue;
+            if (ml->peers[i].kind != ML_PEER_KIND_TAILNET) continue;   /* esphome-tailcat */
 
             bool present = false;
             cJSON *pj;
@@ -2688,6 +2689,7 @@ static void map_sliced_peers(microlink_t *ml) {
         int swept = 0;
         for (int i = 0; i < ML_MAX_PEERS; i++) {
             if (!ml->peers[i].active) continue;
+            if (ml->peers[i].kind != ML_PEER_KIND_TAILNET) continue;   /* esphome-tailcat */
             bool present = false;
             for (int j = 0; j < key_count && !present; j++) {
                 present = memcmp(keys + (size_t)j * 32, ml->peers[i].public_key, 32) == 0;
@@ -4074,9 +4076,9 @@ void ml_coord_task(void *arg) {
         }
     }
 
-    /* esphome-tailcat: Tailcat mode has no control plane. ml_tailcat_coord_run points
-     * the DERP and STUN code at the configured relay and returns on shutdown. */
-    if (ml->config.tailcat) {
+    /* esphome-tailcat: Tailcat alone has no control plane. ml_tailcat_coord_run keeps
+     * Tailcat's relay and STUN going and returns on shutdown. */
+    if (!ml_tailnet_enabled(ml)) {
         ml_tailcat_coord_run(ml);
         ESP_LOGI(TAG, "Coord task exiting (Tailcat)");
         ml_task_exiting(ml);
@@ -4085,6 +4087,8 @@ void ml_coord_task(void *arg) {
     }
 
     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
+        ml_tailcat_coord_tick(ml);   /* esphome-tailcat: Tailcat beside the tailnet (no-op if off) */
+
         /* Check for commands (non-blocking) */
         if (xQueueReceive(ml->coord_cmd_queue, &cmd, 0) == pdTRUE) {
             switch (cmd) {

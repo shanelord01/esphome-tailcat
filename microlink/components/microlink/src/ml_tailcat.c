@@ -2,88 +2,111 @@
  * Portions derived from Tailcat, Copyright (c) 2020 Tailscale Inc & contributors,
  * BSD-3-Clause (the licence text is in licenses/tailcat-LICENSE at the repository root).
  *
- * esphome-tailcat: Tailcat server mode (config.tailcat).
+ * esphome-tailcat: Tailcat server (config.tailcat), alone or beside the tailnet.
  *
  * Tailcat (https://github.com/tailscale/tailcat, BSD-3-Clause) is WireGuard over Tailscale's
  * DERP relays and disco path discovery, with no control plane. This file makes microlink act
- * as a Tailcat server, following the server half of tailcat.go at v0.8.0:
+ * as a Tailcat server, following the server half of tailcat.go at v0.8.0. Tailcat is kept
+ * apart from the tailnet (docs/adr/0001):
  *
- *  - The unit's identity is microlink's own node (WireGuard) key and disco key, plus a random
- *    32-byte WireGuard pre-shared key, all kept in the "microlink" NVS namespace.
- *  - The coord task does not talk to any control plane. It points the DERP and STUN code at
- *    the one relay in the config, asks the DERP I/O task to connect, keeps STUN fresh for the
- *    CallMeMaybe endpoints, and prints the "tc..." address to the serial console once the
- *    relay is up. The address holds the pre-shared key, so it never goes to the logger
- *    (whose output also reaches the web server and the API).
- *  - A client sends a "meow" over the relay. If its node key is in config.tailcat_allow, the
- *    wg_mgr task adds it as a WireGuard and disco peer (pre-shared key, IPv6 address
- *    tcAddrForKey(client)) and answers "meowed". Anyone else gets no answer.
- *  - The tunnel is IPv6 only, as in Tailcat. The unit's tunnel address is tcAddrForKey(node
- *    key). IPv4 arriving through the tunnel is dropped (see ml_tailcat_netif_input), so a
- *    client cannot use lwIP's IPv4 forwarding to reach the LAN.
- *
- * Peers are keyed by an IPv4 "vpn_ip" all through microlink. Tailcat clients have none, so
- * each one gets an internal ID from 100.127.0.0/16 (ml_tailcat_alloc_vpn_ip). These IDs are
- * never used on the wire: they are the WireGuard allowed-IP of the peer, and IPv4 from the
- * tunnel is dropped before lwIP sees it.
+ *  - Its own identity: a WireGuard node key, a disco key and a 32-byte pre-shared key, in the
+ *    "microlink" NVS namespace under their own names. The node key is the WireGuard device's
+ *    second identity (wireguardif_set_identity), so one interface and one UDP socket serve
+ *    both networks and a handshake goes to the key it was made for.
+ *  - Its own relay connection (ml_relay_t), with its own queue, event group and reader and
+ *    writer tasks, logged in with the Tailcat node key. It dials the configured relay and
+ *    never comes from or changes the tailnet's DERP map.
+ *  - A client sends a "meow" over that relay. If its node key is in config.tailcat_allow, the
+ *    wg_mgr task adds it as a Tailcat client (ML_PEER_KIND_TAILCAT: IPv6 only, the pre-shared
+ *    key, the Tailcat identity) and answers "meowed". Anyone else gets no answer.
+ *  - The coord task keeps Tailcat going: with a tailnet each loop calls ml_tailcat_coord_tick,
+ *    without one ml_tailcat_coord_run is the whole task. Once the relay is up, the "tc..."
+ *    address goes to the serial console. The address holds the pre-shared key, so it never
+ *    goes to the logger (whose output also reaches the web server and the API).
  */
-#include "microlink_internal.h"
+#include "ml_tailcat.h"
 #include "ml_tailcat_wire.h"
+#include "ml_x25519.h"
+#include "wireguard.h"
 
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "nvs.h"
+#include "lwip/sockets.h"
 #include "lwip/ip6_addr.h"
 #include "lwip/netif.h"
-#include "lwip/pbuf.h"
-#include "lwip/prot/ip.h"
-#include "lwip/tcpip.h"
 
 static const char *TAG = "ml_tailcat";
 
-#define TC_NVS_NAMESPACE   "microlink"   /* same namespace as the keys: a factory reset clears both */
+#define TC_NVS_NAMESPACE   "microlink"   /* same namespace as the tailnet keys: a factory reset clears both */
+#define TC_NVS_KEY_WG      "tc_wg_pri"
+#define TC_NVS_KEY_DISCO   "tc_disco_pri"
 #define TC_NVS_KEY_PSK     "tc_psk"
-#define TC_DEFAULT_REGION  900           /* local label only; never on the wire for an embedded node */
-#define TC_VPN_ID_BASE     0x647F0000u   /* 100.127.0.0: internal peer IDs, see the top of the file */
-#define TC_ADDRESS_MAX     512
+#define TC_NOTE_PREFERRED_MS 60000
 
 /* ---------------------------------------------------------------------------
- * Pre-shared key
+ * Identity
  * ------------------------------------------------------------------------- */
 
-static void tc_load_or_generate_psk(microlink_t *ml) {
-    nvs_handle_t h;
-    if (nvs_open(TC_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
-        /* Same as the node key in this case: it works, but the address changes every boot. */
-        esp_fill_random(ml->tailcat_psk, sizeof(ml->tailcat_psk));
-        ESP_LOGW(TAG, "NVS unavailable: the pre-shared key (and the address) will not survive a reboot");
-        return;
+/* Load one 32-byte secret, or make and save a new one (clamped when it is an X25519 private
+ * key). *saved goes false when it will not survive a reboot. */
+static void tc_load_or_make(nvs_handle_t h, bool have_nvs, const char *name, uint8_t out[32],
+                            bool clamp, bool *saved) {
+    size_t len = 32;
+    if (have_nvs && nvs_get_blob(h, name, out, &len) == ESP_OK && len == 32) return;
+    esp_fill_random(out, 32);
+    if (clamp) {
+        out[0] &= 248;
+        out[31] &= 127;
+        out[31] |= 64;
     }
-    size_t len = sizeof(ml->tailcat_psk);
-    if (nvs_get_blob(h, TC_NVS_KEY_PSK, ml->tailcat_psk, &len) != ESP_OK || len != sizeof(ml->tailcat_psk)) {
-        esp_fill_random(ml->tailcat_psk, sizeof(ml->tailcat_psk));
-        if (nvs_set_blob(h, TC_NVS_KEY_PSK, ml->tailcat_psk, sizeof(ml->tailcat_psk)) != ESP_OK ||
-            nvs_commit(h) != ESP_OK) {
-            ESP_LOGW(TAG, "Could not save the pre-shared key: the address will change on reboot");
-        } else {
-            ESP_LOGI(TAG, "Generated a new pre-shared key");
-        }
+    if (!have_nvs || nvs_set_blob(h, name, out, 32) != ESP_OK) *saved = false;
+}
+
+static void tc_load_identity(struct ml_tailcat *tc) {
+    nvs_handle_t h = 0;
+    bool have_nvs = nvs_open(TC_NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK;
+    bool saved = true;
+    tc_load_or_make(h, have_nvs, TC_NVS_KEY_WG, tc->wg_private, true, &saved);
+    tc_load_or_make(h, have_nvs, TC_NVS_KEY_DISCO, tc->disco_private, true, &saved);
+    tc_load_or_make(h, have_nvs, TC_NVS_KEY_PSK, tc->psk, false, &saved);
+    if (have_nvs) {
+        if (nvs_commit(h) != ESP_OK) saved = false;
+        nvs_close(h);
     }
-    nvs_close(h);
+    if (!saved) {
+        ESP_LOGW(TAG, "Could not save the Tailcat keys: the address will change on reboot");
+    }
+    ml_x25519_base(tc->wg_public, tc->wg_private, 1);
+    ml_x25519_base(tc->disco_public, tc->disco_private, 1);
+    ml_tc_addr_for_key(tc->wg_public, tc->ip6);
 }
 
 /* ---------------------------------------------------------------------------
- * Init / deinit (microlink_init / microlink_destroy, before any task runs)
+ * Init / start / stop / deinit
  * ------------------------------------------------------------------------- */
+
+bool ml_tailnet_enabled(const microlink_t *ml) {
+    /* Tailcat alone is the one case without a tailnet: tailcat on and no auth key. */
+    return !ml->config.tailcat || (ml->config.auth_key && ml->config.auth_key[0]);
+}
 
 esp_err_t ml_tailcat_init(microlink_t *ml) {
     const microlink_config_t *c = &ml->config;
 
+    /* A second relay connection (TLS session, queue, two task stacks) does not fit beside the
+     * tailnet in internal RAM alone; esphome-tailcat supports Tailcat on PSRAM boards only. */
+    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0) {
+        ESP_LOGE(TAG, "Tailcat needs PSRAM, which this board does not have");
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
     if (!c->tailcat_derp_host || !c->tailcat_derp_host[0] ||
-        strlen(c->tailcat_derp_host) >= sizeof(ml->derp_regions[0].nodes[0].hostname)) {
+        strlen(c->tailcat_derp_host) >= ML_TC_HOST_MAX) {
         ESP_LOGE(TAG, "tailcat_derp_host missing or too long");
         return ESP_ERR_INVALID_ARG;
     }
@@ -95,83 +118,140 @@ esp_err_t ml_tailcat_init(microlink_t *ml) {
         return ESP_ERR_INVALID_ARG;
     }
 
+    struct ml_tailcat *tc = ml_psram_calloc(1, sizeof(*tc));
+    if (!tc) return ESP_ERR_NO_MEM;
+    ml->tc = tc;   /* from here on ml_tailcat_deinit cleans up */
+    tc->conn.sockfd = -1;
+
     /* Own copy of the allow list: the caller's array need not outlive the call. */
-    ml->tailcat_allow = NULL;
     if (c->tailcat_allow_count > 0) {
-        ml->tailcat_allow = ml_psram_malloc((size_t)c->tailcat_allow_count * 32);
-        if (!ml->tailcat_allow) return ESP_ERR_NO_MEM;
-        memcpy(ml->tailcat_allow, c->tailcat_allow, (size_t)c->tailcat_allow_count * 32);
+        tc->allow = ml_psram_malloc((size_t)c->tailcat_allow_count * 32);
+        if (!tc->allow) goto fail_mem;
+        memcpy(tc->allow, c->tailcat_allow, (size_t)c->tailcat_allow_count * 32);
+        tc->allow_count = c->tailcat_allow_count;
     } else {
         ESP_LOGW(TAG, "Tailcat allow list is empty: no client can connect");
     }
-    ml->config.tailcat_allow = NULL;   /* only ml->tailcat_allow is used from here on */
+    ml->config.tailcat_allow = NULL;   /* only tc->allow is used from here on */
 
-    tc_load_or_generate_psk(ml);
-    ml_tc_addr_for_key(ml->wg_public_key, ml->tailcat_ip6);
-    ml->tailcat_next_vpn_ip = 2;   /* as Tailcat: the server is 1, clients 2, 3, ... never reused */
+    tc_load_identity(tc);
+    tc->next_id = 2;   /* as Tailcat: the server is 1, clients 2, 3, ... never reused */
 
-    /* The one relay: home region for the DERP I/O task and STUN primary (ml_stun.c reads
-     * nodes[0] of the home region). Nothing else writes derp_regions in this mode: the
-     * coord task that parses DERP maps does not run. */
-    uint16_t region = c->tailcat_region_id ? c->tailcat_region_id : TC_DEFAULT_REGION;
-    ml_derp_region_t *r = &ml->derp_regions[0];
-    memset(r, 0, sizeof(*r));
-    r->region_id = region;
-    strlcpy(r->code, "tc", sizeof(r->code));
-    strlcpy(r->name, "Tailcat", sizeof(r->name));
-    strlcpy(r->nodes[0].hostname, c->tailcat_derp_host, sizeof(r->nodes[0].hostname));
-    if (c->tailcat_derp_ipv4) strlcpy(r->nodes[0].ipv4, c->tailcat_derp_ipv4, sizeof(r->nodes[0].ipv4));
-    r->nodes[0].derp_port = c->tailcat_derp_port;
-    r->node_count = 1;
-    ml->derp_region_count = 1;
-    ml->derp_home_region = region;
-    ml->derp_region_default = region;
+    strlcpy(tc->host, c->tailcat_derp_host, sizeof(tc->host));
+    tc->port = c->tailcat_derp_port ? c->tailcat_derp_port : 443;
+    tc->tx_queue = xQueueCreate(ML_DERP_TX_QUEUE_DEPTH, sizeof(ml_derp_tx_item_t));
+    tc->events = xEventGroupCreate();
+    if (!tc->tx_queue || !tc->events) goto fail_mem;
+    ml_relay_init(&tc->relay, ml, ML_RELAY_TAILCAT, &tc->conn, tc->tx_queue, tc->events,
+                  tc->wg_public, tc->wg_private);
 
-    /* The address: node key, disco key, pre-shared key and the embedded relay. */
-    ml->tailcat_address = ml_psram_malloc(TC_ADDRESS_MAX);
-    if (!ml->tailcat_address) {
-        ml_tailcat_deinit(ml);
-        return ESP_ERR_NO_MEM;
-    }
+    /* The address: node key, disco key, pre-shared key and the relay. */
+    tc->address = ml_psram_malloc(ML_TC_ADDRESS_MAX);
+    if (!tc->address) goto fail_mem;
     ml_tc_derp_node_t node = {
-        .host = c->tailcat_derp_host,
-        .ipv4 = c->tailcat_derp_ipv4,
+        .host = tc->host,
+        .ipv4 = (c->tailcat_derp_ipv4 && c->tailcat_derp_ipv4[0]) ? c->tailcat_derp_ipv4 : NULL,
         .ipv6 = NULL,
-        .derp_port = (c->tailcat_derp_port == 443) ? 0 : c->tailcat_derp_port,
+        .derp_port = (tc->port == 443) ? 0 : (uint16_t)tc->port,
         .stun_port = 0,
     };
-    ml_tc_conn_info_t ci = { .psk = ml->tailcat_psk, .node = &node, .region_id = 0 };
-    memcpy(ci.server_public, ml->wg_public_key, 32);
-    memcpy(ci.disco_public, ml->disco_public_key, 32);
-    if (ml_tc_encode_address(&ci, ml->tailcat_address, TC_ADDRESS_MAX) == 0) {
+    ml_tc_conn_info_t ci = { .psk = tc->psk, .node = &node, .region_id = 0 };
+    memcpy(ci.server_public, tc->wg_public, 32);
+    memcpy(ci.disco_public, tc->disco_public, 32);
+    if (ml_tc_encode_address(&ci, tc->address, ML_TC_ADDRESS_MAX) == 0) {
         ESP_LOGE(TAG, "Could not encode the Tailcat address");
         ml_tailcat_deinit(ml);
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "Tailcat server: relay %s, %u allowed client(s)",
-             c->tailcat_derp_host, (unsigned)c->tailcat_allow_count);
+    ESP_LOGI(TAG, "Tailcat server: relay %s, %u allowed client(s)%s", tc->host,
+             (unsigned)tc->allow_count, ml_tailnet_enabled(ml) ? ", beside the tailnet" : "");
+    return ESP_OK;
+
+fail_mem:
+    ml_tailcat_deinit(ml);
+    return ESP_ERR_NO_MEM;
+}
+
+esp_err_t ml_tailcat_start(microlink_t *ml) {
+    struct ml_tailcat *tc = ml->tc;
+    if (!tc || tc->started) return ESP_OK;
+    /* Same stack, priority and core as the tailnet relay's pair. */
+    if (xTaskCreatePinnedToCore(ml_relay_tx_task, "ml_tc_tx", ML_TASK_DERP_TX_STACK, &tc->relay,
+                                ML_TASK_DERP_TX_PRIO, &tc->tx_task, ML_TASK_DERP_TX_CORE) != pdPASS) {
+        return ESP_FAIL;
+    }
+    __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
+    tc->started = true;   /* the writer is running: a second start must not make another */
+    if (xTaskCreatePinnedToCore(ml_relay_rx_task, "ml_tc_rx", ML_TASK_DERP_TX_STACK, &tc->relay,
+                                ML_TASK_DERP_TX_PRIO, &tc->rx_task, ML_TASK_DERP_TX_CORE) != pdPASS) {
+        return ESP_FAIL;   /* the writer exits on the shutdown bit like every other task */
+    }
+    __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
     return ESP_OK;
 }
 
+void ml_tailcat_stop(microlink_t *ml) {
+    /* As microlink_stop does for the tailnet relay: wake a task blocked on the socket. */
+    if (ml->tc && ml->tc->conn.sockfd >= 0) shutdown(ml->tc->conn.sockfd, SHUT_RDWR);
+}
+
 void ml_tailcat_deinit(microlink_t *ml) {
-    if (!ml) return;
-    if (ml->tailcat_address) {
-        memset(ml->tailcat_address, 0, TC_ADDRESS_MAX);
-        free(ml->tailcat_address);
-        ml->tailcat_address = NULL;
+    if (!ml || !ml->tc) return;
+    struct ml_tailcat *tc = ml->tc;
+    if (tc->events) {   /* the relay was set up; its tasks are gone (microlink_stop) */
+        ml_relay_disconnect(&tc->relay);
+        ml_relay_free_saved_session(&tc->relay);
     }
-    free(ml->tailcat_allow);
-    ml->tailcat_allow = NULL;
-    memset(ml->tailcat_psk, 0, sizeof(ml->tailcat_psk));
+    if (tc->tx_queue) vQueueDelete(tc->tx_queue);
+    if (tc->events) vEventGroupDelete(tc->events);
+    if (tc->address) {
+        memset(tc->address, 0, ML_TC_ADDRESS_MAX);
+        free(tc->address);
+    }
+    free(tc->allow);
+    memset(tc, 0, sizeof(*tc));   /* keys */
+    free(tc);
+    ml->tc = NULL;
 }
 
 size_t microlink_tailcat_address(const microlink_t *ml, char *out, size_t out_len) {
-    if (!ml || !out || out_len == 0 || !ml->config.tailcat || !ml->tailcat_address) return 0;
-    size_t n = strlen(ml->tailcat_address);
+    if (!ml || !out || out_len == 0 || !ml->tc || !ml->tc->address) return 0;
+    size_t n = strlen(ml->tc->address);
     if (n + 1 > out_len) return 0;
-    memcpy(out, ml->tailcat_address, n + 1);
+    memcpy(out, ml->tc->address, n + 1);
     return n;
+}
+
+bool microlink_tailcat_connected(const microlink_t *ml) {
+    return ml && ml->tc && ml->tc->conn.connected;
+}
+
+/* ---------------------------------------------------------------------------
+ * Relay hooks (ml_derp.c)
+ * ------------------------------------------------------------------------- */
+
+bool ml_tailcat_relay_target(ml_relay_t *r, const char **host, int *port) {
+    struct ml_tailcat *tc = r->ml->tc;
+    if (!tc || r != &tc->relay || !tc->host[0]) return false;
+    *host = tc->host;
+    *port = tc->port;
+    return true;
+}
+
+/* A Tailcat client's packets go on the Tailcat relay, everything else on the tailnet's.
+ * Keys are unique across the two kinds: the meow handler refuses a key a tailnet peer has.
+ * Called from several tasks: reads the peer table the way upstream's wg_derp_output_cb does. */
+ml_relay_t *ml_relay_for_key(microlink_t *ml, const uint8_t key[32]) {
+    if (ml->tc && key) {
+        for (int i = 0; i < ML_MAX_PEERS; i++) {
+            const ml_peer_t *p = &ml->peers[i];
+            if (p->kind == ML_PEER_KIND_TAILCAT && memcmp(p->public_key, key, 32) == 0) {
+                return &ml->tc->relay;
+            }
+        }
+    }
+    return &ml->derp_relay;
 }
 
 /* ---------------------------------------------------------------------------
@@ -180,35 +260,39 @@ size_t microlink_tailcat_address(const microlink_t *ml, char *out, size_t out_le
 
 bool ml_tailcat_client_allowed(const microlink_t *ml, const uint8_t key[32]) {
     bool ok = false;
-    for (unsigned i = 0; i < ml->config.tailcat_allow_count; i++) {
-        ok |= ml_tc_key_equal(ml->tailcat_allow[i], key);   /* no early exit */
+    if (!ml->tc) return false;
+    for (unsigned i = 0; i < ml->tc->allow_count; i++) {
+        ok |= ml_tc_key_equal(ml->tc->allow[i], key);   /* no early exit */
     }
     return ok;
 }
 
-uint32_t ml_tailcat_alloc_vpn_ip(microlink_t *ml) {
-    if (ml->tailcat_next_vpn_ip > 0xFFFE) return 0;   /* 65k meows: give up rather than wrap */
-    return TC_VPN_ID_BASE + ml->tailcat_next_vpn_ip++;
+uint32_t ml_tailcat_alloc_id(microlink_t *ml) {
+    /* 131k meows from new clients: give up until restart rather than wrap. */
+    if (!ml->tc || ml->tc->next_id >= ~ML_TC_ID_MASK) return 0;
+    return ML_TC_ID_BASE + ml->tc->next_id++;
 }
 
-/* netif->input of the WireGuard netif in Tailcat mode: IPv6 goes on to tcpip_input, anything
- * else is dropped here. wireguardif calls this after decryption and its source check. */
-err_t ml_tailcat_netif_input(struct pbuf *p, struct netif *inp) {
-    if (p && p->len >= 1 && IP_HDR_GET_VERSION(p->payload) == 6) {
-        return tcpip_input(p, inp);
-    }
-    pbuf_free(p);
-    return ERR_OK;   /* consumed */
+bool ml_tailcat_is_id(uint32_t vpn_ip) {
+    return (vpn_ip & ML_TC_ID_MASK) == ML_TC_ID_BASE;
+}
+
+int ml_tailcat_reserved_slots(const microlink_t *ml) {
+    /* One slot per allowed client, but the tailnet keeps at least one. */
+    if (!ml->tc || !ml_tailnet_enabled(ml)) return 0;
+    int n = ml->tc->allow_count;
+    return n < ML_MAX_PEERS ? n : ML_MAX_PEERS - 1;
 }
 
 /* ---------------------------------------------------------------------------
  * IPv6 route hook (CONFIG_LWIP_HOOK_IP6_ROUTE_CUSTOM)
  *
- * The unit's tunnel address is a dynamic-style /128 in fd7a:115c:a1e0::/48, and each client
- * is another /128 in that /48 with a different /64. lwIP's ip6_route only matches a netif on
- * the same /64, so without this hook replies to clients would go to the Wi-Fi default route.
- * Runs on the tcpip thread. s_tc_netif is set and cleared on the tcpip thread too (see
- * ml_tailcat_set_route_netif).
+ * The unit's tunnel address is a /128 in fd7a:115c:a1e0::/48, and each client is another
+ * /128 in that /48 with a different /64. lwIP's ip6_route only matches a netif on the same
+ * /64, so without this hook replies to clients would go to the Wi-Fi default route. Only the
+ * clients' own addresses are routed here: the /48 is also the tailnet's IPv6 range. Runs on
+ * the tcpip thread, which also owns the peer table it reads; s_tc_netif is set and cleared
+ * there too (ml_tailcat_set_route_netif).
  * ------------------------------------------------------------------------- */
 
 static struct netif *s_tc_netif;
@@ -224,32 +308,72 @@ struct netif *lwip_hook_ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
      * reply must then still go to the tunnel (which starts a handshake or refuses it), never
      * out of Wi-Fi in clear text. s_tc_netif is only set while the netif exists. */
     struct netif *n = s_tc_netif;
-    if (!n || !dest) return NULL;
-    /* fd7a:115c:a1e0::/48 (addr[] is in network order) */
-    if ((dest->addr[0] == PP_HTONL(0xfd7a115cUL)) &&
-        ((dest->addr[1] & PP_HTONL(0xffff0000UL)) == PP_HTONL(0xa1e00000UL))) {
-        return n;
+    if (!n || !dest || !n->state) return NULL;
+    const struct wireguard_device *dev = (const struct wireguard_device *)n->state;
+    for (int x = 0; x < WIREGUARD_MAX_PEERS; x++) {
+        const struct wireguard_peer *p = &dev->peers[x];
+        if (p->valid && p->ip6_valid && ip6_addr_zoneless_eq(dest, &p->ip6)) return n;
     }
     return NULL;
 }
 #endif
 
 /* ---------------------------------------------------------------------------
- * Coord task body in Tailcat mode
+ * Coord task
  * ------------------------------------------------------------------------- */
 
-static bool s_tc_printed;   /* the address goes to the console once per boot, not per instance */
-
-static void tc_print_address(const microlink_t *ml) {
+static void tc_print_address(const struct ml_tailcat *tc) {
     /* Serial console only (the ESP-IDF console), not ESP_LOG: logger output also reaches
      * the web server's log stream and the API. The address is the key to the unit. */
-    printf("\n[tailcat] address: %s\n[tailcat] tunnel: ", ml->tailcat_address);
+    printf("\n[tailcat] address: %s\n[tailcat] tunnel: ", tc->address);
     for (int i = 0; i < 16; i += 2) {
-        printf("%02x%02x%s", ml->tailcat_ip6[i], ml->tailcat_ip6[i + 1], i < 14 ? ":" : "\n");
+        printf("%02x%02x%s", tc->ip6[i], tc->ip6[i + 1], i < 14 ? ":" : "\n");
     }
     fflush(stdout);
 }
 
+static void tc_note_preferred(struct ml_tailcat *tc) {
+    uint8_t *ka = malloc(1);
+    if (!ka) return;
+    *ka = 0x01;
+    ml_derp_tx_item_t item = { .data = ka, .len = 1, .frame_type = 0x07 };
+    memset(item.dest_pubkey, 0, 32);
+    if (xQueueSend(tc->tx_queue, &item, 0) != pdTRUE) free(ka);
+}
+
+void ml_tailcat_coord_tick(microlink_t *ml) {
+    struct ml_tailcat *tc = ml->tc;
+    if (!tc) return;
+    uint64_t now = ml_get_time_ms();
+
+    /* Ask once: from then on the relay's writer task reconnects by itself (derp_wanted). */
+    if (!tc->requested) {
+        tc->requested = true;
+        xEventGroupSetBits(tc->events, ML_EVT_DERP_CONNECT_REQ);
+    }
+
+    bool up = tc->conn.connected;
+    if (up != tc->connected) {
+        tc->connected = up;
+        if (up) {
+            ESP_LOGI(TAG, "Tailcat relay connected");
+            tc->last_note_preferred_ms = now;   /* the connect sent one */
+            if (!tc->printed) {
+                tc->printed = true;
+                tc_print_address(tc);
+            }
+        } else {
+            ESP_LOGW(TAG, "Tailcat relay connection lost; reconnecting");
+        }
+    }
+    /* NotePreferred every 60 s, as the tailnet coord path does for its relay. */
+    if (up && now - tc->last_note_preferred_ms > TC_NOTE_PREFERRED_MS) {
+        tc_note_preferred(tc);
+        tc->last_note_preferred_ms = now;
+    }
+}
+
+/* Without a tailnet nothing else runs STUN: the public endpoint for CallMeMaybe. */
 static void tc_send_stun(microlink_t *ml) {
     ml->stun_last_probe_ms = ml_get_time_ms();
     if (ml->stun_primary_ip) {
@@ -276,81 +400,57 @@ static void tc_handle_stun(microlink_t *ml) {
 }
 
 void ml_tailcat_coord_run(microlink_t *ml) {
+    struct ml_tailcat *tc = ml->tc;
     ml->state = ML_STATE_CONNECTING;
+    if (!tc) {   /* cannot happen: microlink_init fails without a tailnet or Tailcat */
+        xEventGroupWaitBits(ml->events, ML_EVT_SHUTDOWN_REQUEST, pdFALSE, pdFALSE, portMAX_DELAY);
+        return;
+    }
 
-    /* STUN against the relay (nodes[0] of the home region), for CallMeMaybe endpoints. */
     ml_stun_resolve_servers(ml);
     ml->stun_retry_count = 1;
     tc_send_stun(ml);
+    tc->last_restun_ms = ml_get_time_ms();
 
-    /* No control plane: wg_mgr may bring the tunnel up now (vpn_ip stays 0, the IPv4
-     * address is unused), and the DERP I/O task may connect. */
+    /* No control plane: wg_mgr may bring the tunnel up now (vpn_ip stays 0). */
     xEventGroupSetBits(ml->events, ML_EVT_COORD_REGISTERED);
-    xEventGroupSetBits(ml->events, ML_EVT_DERP_CONNECT_REQ);
 
-    bool up = false;          /* relay connection as last reported to the app */
-    uint64_t last_keepalive_ms = 0;
-    uint64_t last_restun_ms = ml_get_time_ms();
-
+    bool up = false;   /* as last reported to the app */
     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
         uint64_t now = ml_get_time_ms();
         tc_handle_stun(ml);
 
         /* microlink_start / microlink_rebind send commands meant for the control-plane client.
          * Drain them (the queue would fill and make rebind block); a reconnect request means
-         * the network may have changed, so STUN again. The DERP I/O task reconnects itself. */
+         * the network may have changed, so STUN again. */
         ml_coord_cmd_t cmd;
         while (xQueueReceive(ml->coord_cmd_queue, &cmd, 0) == pdTRUE) {
             if (cmd == ML_CMD_FORCE_RECONNECT) {
                 ml->stun_retry_count = 1;
                 tc_send_stun(ml);
-                last_restun_ms = now;
+                tc->last_restun_ms = now;
             }
         }
-
-        /* Retry STUN every 2 s until an answer, then every t_stun_interval_ms. */
         if (ml->stun_retry_count > 0 && ml->stun_retry_count <= ML_STUN_MAX_RETRIES &&
             now - ml->stun_last_probe_ms > ML_STUN_RETRY_INTERVAL_MS) {
             ml->stun_retry_count++;
             tc_send_stun(ml);
         }
-        if (now - last_restun_ms > ml->t_stun_interval_ms) {
+        if (now - tc->last_restun_ms > ml->t_stun_interval_ms) {
             ml->stun_retry_count = 1;
             tc_send_stun(ml);
-            last_restun_ms = now;
+            tc->last_restun_ms = now;
         }
 
-        bool connected = ml->derp.connected;
-        if (connected != up) {
-            /* Report relay up and down, so "connected" means reachable. */
-            up = connected;
+        ml_tailcat_coord_tick(ml);
+
+        /* Without a tailnet, the app's "connected" means the Tailcat relay is up. */
+        if (tc->connected != up) {
+            up = tc->connected;
             ml->state = up ? ML_STATE_CONNECTED : ML_STATE_CONNECTING;
-            if (up) {
-                ml->connected_at_ms = now;
-                ESP_LOGI(TAG, "Relay connected; Tailcat server ready");
-                if (!s_tc_printed) {
-                    s_tc_printed = true;
-                    tc_print_address(ml);
-                }
-            } else {
-                ESP_LOGW(TAG, "Relay connection lost; the DERP task is reconnecting");
-            }
+            if (up) ml->connected_at_ms = now;
             if (ml->state_cb) ml->state_cb(ml, ml->state, ml->state_cb_data);
         }
-        if (connected) {
-            /* NotePreferred every 60 s, as the Tailscale coord path does. */
-            if (now - last_keepalive_ms > 60000) {
-                uint8_t *ka = malloc(1);
-                if (ka) {
-                    *ka = 0x01;
-                    ml_derp_tx_item_t item = { .data = ka, .len = 1, .frame_type = 0x07 };
-                    memset(item.dest_pubkey, 0, 32);
-                    if (xQueueSend(ml->derp_tx_queue, &item, 0) != pdTRUE) free(ka);
-                }
-                last_keepalive_ms = now;
-            }
-        }
-
         xEventGroupWaitBits(ml->events, ML_EVT_SHUTDOWN_REQUEST, pdFALSE, pdFALSE, pdMS_TO_TICKS(200));
     }
 }

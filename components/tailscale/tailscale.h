@@ -49,8 +49,9 @@ class TailscaleComponent : public Component {
   void set_netcheck_override_threshold(uint32_t ms) { this->netcheck_override_threshold_ms_ = ms; }
   void set_derp_tls_verify(bool enabled) { this->derp_tls_verify_ = enabled; }
   void set_derp_region(uint16_t region) { this->derp_region_ = region; }
-  // esphome-tailcat: Tailcat server mode (see microlink's src/ml_tailcat.c). No auth key or
-  // control plane; clients whose node key is added here may connect over the given relay.
+  // esphome-tailcat: a Tailcat server (see microlink's src/ml_tailcat.c), beside the tailnet
+  // with an auth key, alone without. Clients whose node key is added here may connect over
+  // the given relay.
   void set_tailcat_relay(const std::string &host, const std::string &ipv4, uint16_t port, uint16_t region) {
     this->tailcat_ = true;
     this->tailcat_host_ = host;
@@ -80,6 +81,10 @@ class TailscaleComponent : public Component {
   }
   void set_ha_connected_binary_sensor(binary_sensor::BinarySensor *sensor) {
     this->ha_connected_sensor_ = sensor;
+  }
+  // esphome-tailcat
+  void set_tailcat_connected_binary_sensor(binary_sensor::BinarySensor *sensor) {
+    this->tailcat_connected_sensor_ = sensor;
   }
   void set_vpn_auto_rollback_binary_sensor(binary_sensor::BinarySensor *sensor) {
     this->vpn_auto_rollback_sensor_ = sensor;
@@ -246,6 +251,7 @@ class TailscaleComponent : public Component {
   binary_sensor::BinarySensor *key_expiry_warning_sensor_{nullptr};
   binary_sensor::BinarySensor *ha_connected_sensor_{nullptr};
   binary_sensor::BinarySensor *vpn_auto_rollback_sensor_{nullptr};
+  binary_sensor::BinarySensor *tailcat_connected_sensor_{nullptr};  // esphome-tailcat
 #endif
 #ifdef USE_TEXT_SENSOR
   text_sensor::TextSensor *ip_address_sensor_{nullptr};

@@ -24,6 +24,11 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional("vpn_auto_rollback"): binary_sensor.binary_sensor_schema(
             entity_category="diagnostic",
         ),
+        # esphome-tailcat: the Tailcat relay is connected (needs tailcat: in tailscale:).
+        cv.Optional("tailcat_connected"): binary_sensor.binary_sensor_schema(
+            device_class="connectivity",
+            entity_category="diagnostic",
+        ),
     }
 )
 
@@ -42,3 +47,6 @@ async def to_code(config):
     if "vpn_auto_rollback" in config:
         rb = await binary_sensor.new_binary_sensor(config["vpn_auto_rollback"])
         cg.add(parent.set_vpn_auto_rollback_binary_sensor(rb))
+    if "tailcat_connected" in config:
+        tc = await binary_sensor.new_binary_sensor(config["tailcat_connected"])
+        cg.add(parent.set_tailcat_connected_binary_sensor(tc))
