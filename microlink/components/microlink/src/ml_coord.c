@@ -4074,6 +4074,16 @@ void ml_coord_task(void *arg) {
         }
     }
 
+    /* esphome-tailcat: Tailcat mode has no control plane. ml_tailcat_coord_run points
+     * the DERP and STUN code at the configured relay and returns on shutdown. */
+    if (ml->config.tailcat) {
+        ml_tailcat_coord_run(ml);
+        ESP_LOGI(TAG, "Coord task exiting (Tailcat)");
+        ml_task_exiting(ml);
+        vTaskDelete(NULL);
+        return;
+    }
+
     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
         /* Check for commands (non-blocking) */
         if (xQueueReceive(ml->coord_cmd_queue, &cmd, 0) == pdTRUE) {

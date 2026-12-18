@@ -43,8 +43,66 @@ CONF_NETCHECK_OVERRIDE_THRESHOLD = "netcheck_override_threshold"
 CONF_IPN_VERSION = "ipn_version"
 CONF_NETMAP_BUFFER_KB = "netmap_buffer_kb"
 CONF_DERP_REGION = "derp_region"
+CONF_TAILCAT = "tailcat"
+CONF_ALLOW = "allow"
+CONF_DERP_HOST = "derp_host"
+CONF_DERP_IPV4 = "derp_ipv4"
+CONF_DERP_PORT = "derp_port"
+CONF_REGION_ID = "region_id"
 tailscale_ns = cg.esphome_ns.namespace("tailscale")
 TailscaleComponent = tailscale_ns.class_("TailscaleComponent", cg.Component)
+
+
+def _tailcat_key(value):
+    """A client node key as `tailcat genkey --client` prints it: nodekey:<64 hex>, or bare hex."""
+    value = cv.string_strict(value).strip().lower()
+    if value.startswith("nodekey:"):
+        value = value[len("nodekey:"):]
+    if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+        raise cv.Invalid("expected a node key: nodekey: followed by 64 hex characters")
+    return value
+
+
+def _host_name(value):
+    """A DNS host name (letters, digits, hyphens, dots), as the relay's TLS certificate names it."""
+    import re
+
+    value = cv.string_strict(value).strip().lower()
+    label = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
+    if len(value) > 63 or not re.fullmatch(rf"{label}(\.{label})+", value):
+        raise cv.Invalid("expected a host name such as tc302a.ipn.dev (at most 63 characters)")
+    return value
+
+
+TAILCAT_SCHEMA = cv.Schema(
+    {
+        # Client node keys allowed to connect. Required: an empty list would let no one in.
+        cv.Required(CONF_ALLOW): cv.All(cv.ensure_list(_tailcat_key), cv.Length(min=1, max=16)),
+        cv.Required(CONF_DERP_HOST): _host_name,
+        cv.Optional(CONF_DERP_IPV4, default=""): cv.Any(cv.one_of(""), cv.ipv4address),
+        cv.Optional(CONF_DERP_PORT, default=443): cv.port,
+        # Local label for the relay; never on the wire for an embedded relay.
+        cv.Optional(CONF_REGION_ID, default=900): cv.int_range(min=1, max=65535),
+    }
+)
+
+
+def _validate_tailcat(config):
+    if CONF_TAILCAT not in config:
+        if not config[CONF_AUTH_KEY]:
+            raise cv.Invalid("auth_key is required (unless tailcat is set)")
+        return config
+    for other in (CONF_LOGIN_SERVER, CONF_AUTH_KEY):
+        if config.get(other):
+            raise cv.Invalid(f"tailcat runs without a control plane: remove {other}")
+    if CONF_DERP_REGION in config or config[CONF_NETCHECK_OVERRIDE]:
+        raise cv.Invalid("tailcat uses its own relay: remove derp_region and netcheck_override")
+    allow = config[CONF_TAILCAT][CONF_ALLOW]
+    if len(set(allow)) != len(allow):
+        raise cv.Invalid("tailcat allow: the same key is listed twice")
+    if len(allow) > config[CONF_MAX_PEERS]:
+        raise cv.Invalid("tailcat allow: more keys than max_peers, so some clients could never connect")
+    return config
 
 
 def _validate_derp_choice(config):
@@ -60,7 +118,7 @@ CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(TailscaleComponent),
-            cv.Required(CONF_AUTH_KEY): cv.string,
+            cv.Optional(CONF_AUTH_KEY, default=""): cv.string,
             cv.Optional(CONF_HOSTNAME, default=""): cv.string,
             cv.Optional(CONF_MAX_PEERS, default=16): cv.int_range(min=1, max=64),
             cv.Optional(CONF_LOGIN_SERVER, default=""): cv.string,
@@ -100,9 +158,12 @@ CONFIG_SCHEMA = cv.All(
             # the built-in default (4, Frankfurt). A region the tailnet's DERP map
             # does not have falls back to one it has. See the README.
             cv.Optional(CONF_DERP_REGION): cv.int_range(min=1, max=65535),
+            # esphome-tailcat: Tailcat server mode instead of Tailscale (see UPSTREAM.md).
+            cv.Optional(CONF_TAILCAT): TAILCAT_SCHEMA,
         }
     ),
     _validate_derp_choice,
+    _validate_tailcat,
 )
 
 
@@ -126,6 +187,16 @@ async def to_code(config):
             config[CONF_NETCHECK_OVERRIDE_THRESHOLD].total_milliseconds
         )
     )
+
+    if CONF_TAILCAT in config:
+        tc = config[CONF_TAILCAT]
+        ipv4 = str(tc[CONF_DERP_IPV4]) if tc[CONF_DERP_IPV4] else ""
+        cg.add(var.set_tailcat_relay(tc[CONF_DERP_HOST], ipv4, tc[CONF_DERP_PORT], tc[CONF_REGION_ID]))
+        for key in tc[CONF_ALLOW]:
+            cg.add(var.add_tailcat_allow_key(list(bytes.fromhex(key))))
+        # Replies to clients (fd7a:115c:a1e0::/48, a different /64 each) need the IPv6 route hook
+        # in microlink's ml_tailcat.c.
+        add_idf_sdkconfig_option("CONFIG_LWIP_HOOK_IP6_ROUTE_CUSTOM", True)
 
     cg.add(var.set_telemetry_disabled(config[CONF_DISABLE_TELEMETRY]))
     cg.add(var.set_ipn_version(config[CONF_IPN_VERSION]))

@@ -263,6 +263,16 @@ void TailscaleComponent::start_microlink_() {
     this->ipn_version_ += "-t00000000000-g00000000000";
   }
   config.ipn_version = this->ipn_version_.empty() ? nullptr : this->ipn_version_.c_str();
+  if (this->tailcat_) {
+    config.auth_key = nullptr;
+    config.tailcat = true;
+    config.tailcat_allow = reinterpret_cast<const uint8_t (*)[32]>(this->tailcat_allow_.data());
+    config.tailcat_allow_count = static_cast<uint8_t>(this->tailcat_allow_.size() / 32);
+    config.tailcat_region_id = this->tailcat_region_;
+    config.tailcat_derp_host = this->tailcat_host_.c_str();
+    config.tailcat_derp_ipv4 = this->tailcat_ipv4_.empty() ? nullptr : this->tailcat_ipv4_.c_str();
+    config.tailcat_derp_port = this->tailcat_port_;
+  }
 
   // Mask the auth key: show only the prefix so "tskey-auth-..." vs "tskey-client-..."
   // is still distinguishable in logs without leaking the secret portion.
@@ -555,6 +565,11 @@ void TailscaleComponent::dump_config() {
   if (this->derp_region_ != 0) {
     ESP_LOGCONFIG(TAG, "  Home DERP Region: %u (set in YAML)", (unsigned) this->derp_region_);
   }
+  if (this->tailcat_) {
+    // The address itself is printed on the serial console only (it holds the pre-shared key).
+    ESP_LOGCONFIG(TAG, "  Tailcat server: relay %s:%u, %u allowed client(s)", this->tailcat_host_.c_str(),
+                  (unsigned) this->tailcat_port_, (unsigned) (this->tailcat_allow_.size() / 32));
+  }
   ESP_LOGCONFIG(TAG, "  DERP TLS Verify: %s", this->derp_tls_verify_ ? "on" : "off (private CA)");
   ESP_LOGCONFIG(TAG, "  Debug Log: switch-controlled (NVS-persisted)");
 }
@@ -614,8 +629,10 @@ void TailscaleComponent::state_callback(microlink_t *ml, microlink_state_t state
     microlink_ip_to_str(ip, ip_str);
     ESP_LOGI(TAG, "Connected! VPN IP: %s", ip_str);
 
-    // Check if use_address needs updating (init mode or IP mismatch)
-    self->check_ip_config_(ip_str);
+    // Check if use_address needs updating (init mode or IP mismatch). Tailcat mode has no
+    // IPv4 tunnel address (0): nothing to suggest.
+    if (ip != 0)
+      self->check_ip_config_(ip_str);
   } else if (state != ML_STATE_CONNECTED) {
     self->connected_since_ms_ = 0;
     self->tailnet_name_.clear();
@@ -1048,6 +1065,15 @@ void TailscaleComponent::request_reconnect() {
   }
   if (this->ml_ == nullptr) {
     ESP_LOGW(TAG, "Cannot reconnect: microlink not initialized");
+    return;
+  }
+  if (this->tailcat_) {
+    // esphome-tailcat: microlink_rebind restarts the control-plane client, which Tailcat mode
+    // does not run. A new instance reconnects to the relay (same keys, same address).
+    ESP_LOGI(TAG, "Reconnect requested: restarting the Tailcat instance");
+    this->detach_and_stop_instance_();
+    this->reconnect_phase_ = RECONNECT_FULL;
+    this->reconnect_start_ms_ = millis();
     return;
   }
   ESP_LOGI(TAG, "Reconnect requested: starting phase 1 (rebind)...");

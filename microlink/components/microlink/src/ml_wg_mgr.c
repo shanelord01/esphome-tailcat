@@ -38,6 +38,8 @@
 extern void wireguardif_network_rx(void *arg, struct udp_pcb *pcb,
                                     struct pbuf *p, const ip_addr_t *addr, u16_t port);
 
+#include "ml_tailcat_wire.h"
+
 static const char *TAG = "ml_wg_mgr";
 
 /* Forward declarations */
@@ -80,6 +82,33 @@ static void wg_netif_bring_up_cb(void *ctx)
     netif_set_link_up(netif);
 }
 
+/* esphome-tailcat, Tailcat mode: the unit's tunnel address (one static /128-style
+ * address, PREFERRED at once: there is no link to run duplicate address detection on)
+ * and the IPv6 route hook's netif. Runs after wg_netif_bring_up_cb, on the tcpip thread. */
+struct wg_tailcat_up_ctx { struct netif *netif; const uint8_t *ip6; };
+static void wg_tailcat_up_cb(void *ctx)
+{
+    struct wg_tailcat_up_ctx *c = (struct wg_tailcat_up_ctx *)ctx;
+    /* Written directly, as wg_update_vpn_ip does for IPv4. netif_ip6_addr_set_state() would
+     * fire lwIP's extended status callback, and esp_netif's handler takes netif->state for an
+     * esp_netif; on this netif it is the WireGuard device. Lifetimes stay 0 (static). */
+    ip6_addr_t a;
+    memcpy(a.addr, c->ip6, 16);
+    ip6_addr_clear_zone(&a);
+    ip_addr_copy_from_ip6(c->netif->ip6_addr[0], a);
+    c->netif->ip6_addr_state[0] = IP6_ADDR_PREFERRED;
+    ml_tailcat_set_route_netif(c->netif);
+}
+
+/* Give a Tailcat client's WireGuard peer its tunnel address (tcpip thread, see
+ * wireguardif_set_peer_ip6). */
+struct wg_tailcat_peer_ip6_ctx { struct netif *netif; u8_t idx; ip6_addr_t ip6; err_t err; };
+static void wg_tailcat_peer_ip6_cb(void *ctx)
+{
+    struct wg_tailcat_peer_ip6_ctx *c = (struct wg_tailcat_peer_ip6_ctx *)ctx;
+    c->err = wireguardif_set_peer_ip6(c->netif, c->idx, &c->ip6);
+}
+
 /* wireguardif_init creates and binds the device's UDP PCB and arms the
  * periodic timer: PCB and timeout list are TCPIP-thread state too. */
 struct wg_init_ctx { struct netif *netif; err_t err; };
@@ -95,6 +124,7 @@ static void wg_netif_init_cb(void *ctx)
 static void wg_netif_take_down_cb(void *ctx)
 {
     struct netif *netif = (struct netif *)ctx;
+    ml_tailcat_set_route_netif(NULL);   /* Tailcat IPv6 route hook: stop pointing at it */
     netif_set_link_down(netif);
     netif_set_down(netif);
     netif_remove(netif);
@@ -482,9 +512,15 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     /* Tailscale tunnel MTU (see ML_WG_MTU): wireguardif_init set WireGuard's
      * generic 1420. Safe to write here: the netif is not in lwip's list yet. */
     netif->mtu = ML_WG_MTU;
+    /* Tailcat: the netif is spliced in by hand (not netif_add), so mtu6 would stay 0 until the
+     * first link-down; IPv6 output and the TCP MSS use it. */
+    if (ml->config.tailcat) netif->mtu6 = netif->mtu;
 
-    /* Set IP addresses: our VPN IP (or temporary until we get one) */
-    if (ml->vpn_ip != 0) {
+    /* Set IP addresses: our VPN IP (or temporary until we get one).
+     * Tailcat mode: no IPv4 at all (0.0.0.0, so no IPv4 route ever picks this netif). */
+    if (ml->config.tailcat) {
+        IP4_ADDR(&netif->ip_addr.u_addr.ip4, 0, 0, 0, 0);
+    } else if (ml->vpn_ip != 0) {
         uint8_t a = (ml->vpn_ip >> 24) & 0xFF;
         uint8_t b = (ml->vpn_ip >> 16) & 0xFF;
         uint8_t c = (ml->vpn_ip >> 8) & 0xFF;
@@ -493,7 +529,11 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     } else {
         IP4_ADDR(&netif->ip_addr.u_addr.ip4, 100, 64, 0, 1);  /* temp */
     }
-    IP4_ADDR(&netif->netmask.u_addr.ip4, 255, 192, 0, 0);     /* /10 */
+    if (ml->config.tailcat) {
+        IP4_ADDR(&netif->netmask.u_addr.ip4, 0, 0, 0, 0);
+    } else {
+        IP4_ADDR(&netif->netmask.u_addr.ip4, 255, 192, 0, 0); /* /10 */
+    }
     IP4_ADDR(&netif->gw.u_addr.ip4, 0, 0, 0, 0);
 
     /* Use tcpip_input so decrypted packets are posted to the TCPIP thread.
@@ -501,10 +541,17 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
      * thread accesses TCP PCB state without synchronization.  The WG output
      * callback uses raw udp_sendto (not BSD sendto) to avoid deadlock. */
     netif->input = tcpip_input;
+    /* Tailcat: the tunnel is IPv6 only. Drop IPv4 before lwIP sees it, so a client cannot
+     * use lwIP's IPv4 forwarding (CONFIG_LWIP_IP_FORWARD) to reach the LAN. */
+    if (ml->config.tailcat) netif->input = ml_tailcat_netif_input;
 
     /* Add to lwIP's netif list and bring the interface up on tcpip_thread
      * (see wg_netif_bring_up_cb above) */
     wg_tcpip_sync(wg_netif_bring_up_cb, netif);
+    if (ml->config.tailcat) {
+        struct wg_tailcat_up_ctx up = { .netif = netif, .ip6 = ml->tailcat_ip6 };
+        wg_tcpip_sync(wg_tailcat_up_cb, &up);
+    }
 
     /* Create raw UDP PCB for WG output (avoids BSD sendto deadlock on TCPIP
      * thread).  Bind to port 51820 to match the DISCO socket source port.
@@ -648,7 +695,8 @@ static void wg_register_peer(microlink_t *ml, ml_peer_t *p) {
         wireguardif_peer_init(&wg_peer);
 
         wg_peer.public_key = peer_b64;
-        wg_peer.preshared_key = NULL;
+        /* Tailcat: every client shares the unit's pre-shared key (it is in the address). */
+        wg_peer.preshared_key = ml->config.tailcat ? ml->tailcat_psk : NULL;
 
         /* Allowed IP: PEER's VPN IP
          * wireguard-lwip uses allowed_ip for TWO purposes:
@@ -688,6 +736,20 @@ static void wg_register_peer(microlink_t *ml, ml_peer_t *p) {
         err_t wg_err = wireguardif_add_peer(netif, &wg_peer, &wg_peer_idx);
         ml_cpu_heavy_end(add_prio);
 
+        if (wg_err == ERR_OK && wg_peer_idx != WIREGUARDIF_INVALID_INDEX && ml->config.tailcat) {
+            /* Tailcat: the client's tunnel address, the only source it may use. */
+            struct wg_tailcat_peer_ip6_ctx c6 = { .netif = netif, .idx = wg_peer_idx, .err = ERR_VAL };
+            uint8_t a6[16];
+            ml_tc_addr_for_key(p->public_key, a6);
+            memcpy(c6.ip6.addr, a6, 16);
+            ip6_addr_clear_zone(&c6.ip6);
+            wg_tcpip_sync(wg_tailcat_peer_ip6_cb, &c6);
+            if (c6.err != ERR_OK) {
+                ESP_LOGW(TAG, "Tailcat peer IPv6 address refused (%d)", (int)c6.err);
+                wireguardif_remove_peer(netif, wg_peer_idx);
+                wg_err = c6.err;
+            }
+        }
         if (wg_err == ERR_OK && wg_peer_idx != WIREGUARDIF_INVALID_INDEX) {
             p->wg_peer_index = wg_peer_idx;
 
@@ -891,8 +953,9 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
 
     wg_register_peer(ml, p);
 
-    /* Persist to NVS for fast boot next time */
-    ml_peer_nvs_save(p);
+    /* Persist to NVS for fast boot next time. Not in Tailcat mode: clients come back by
+     * meowing, and a cached peer would skip the allow-list check. */
+    if (!ml->config.tailcat) ml_peer_nvs_save(p);
 
     /* Send CallMeMaybe to trigger peer-initiated handshake (NAT traversal).
      * Skip on cellular: our endpoints are behind carrier-grade NAT and
@@ -1701,7 +1764,15 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
  * WireGuard Packet Processing
  * ========================================================================== */
 
+static void tailcat_handle_meow(microlink_t *ml, const ml_rx_packet_t *pkt);
+
 static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
+    /* Tailcat: a meow is a control packet on the relay, never WireGuard. */
+    if (ml->config.tailcat && pkt->via_derp && ml_tc_is_meow(pkt->data, pkt->len)) {
+        tailcat_handle_meow(ml, pkt);
+        free(pkt->data);
+        return;
+    }
     ESP_LOGI(TAG, "WG RX: %d bytes, via_derp=%d, type=%d, from=%02x%02x%02x%02x",
              (int)pkt->len, pkt->via_derp,
              pkt->len >= 4 ? pkt->data[0] : -1,
@@ -1742,6 +1813,128 @@ static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
 
     /* Call WG RX handler — pbuf is PBUF_RAM so data survives async delivery */
     wireguardif_network_rx(device, NULL, p, &addr, pkt->src_port);
+}
+
+/* ============================================================================
+ * Tailcat meow (esphome-tailcat, Tailcat mode only)
+ *
+ * As onMeow in tailcat.go (v0.8.0): the client's node key is the DERP sender (the relay
+ * authenticates it), not the copy inside the packet. A client in the allow list is added
+ * as a peer, once, and every meow from it is answered with "meowed" after that; the client
+ * retries about once a second until it gets one. Anyone else gets no answer at all.
+ * ========================================================================== */
+
+static void tailcat_send_meowed(microlink_t *ml, const uint8_t *dest) {
+    uint8_t m[ML_TC_MEOWED_LEN];
+    ml_tc_encode_meowed(m);
+    if (ml_derp_queue_send(ml, dest, m, sizeof(m)) != ESP_OK) {
+        ESP_LOGW(TAG, "Tailcat: could not queue meowed");
+    }
+}
+
+/* At most one line per 30 s per kind: clients meow once a second. */
+static bool tailcat_log_ok(uint64_t *last_ms) {
+    uint64_t now = ml_get_time_ms();
+    if (*last_ms != 0 && now - *last_ms < 30000) return false;
+    *last_ms = now;
+    return true;
+}
+
+/* A free ml->peers slot and a free WireGuard slot, checked before an ID is spent. */
+static bool tailcat_has_room(const microlink_t *ml) {
+    if (!ml->wg_netif) return false;
+    bool peer_free = false;
+    for (int i = 0; i < ML_MAX_PEERS && i < ml->config.max_peers; i++) {
+        if (!ml->peers[i].active) { peer_free = true; break; }
+    }
+    if (!peer_free) return false;
+    const struct wireguard_device *dev =
+        (const struct wireguard_device *)((struct netif *)ml->wg_netif)->state;
+    if (!dev) return false;
+    for (int x = 0; x < WIREGUARD_MAX_PEERS; x++) {
+        if (!dev->peers[x].valid) return true;
+    }
+    return false;
+}
+
+static void tailcat_handle_meow(microlink_t *ml, const ml_rx_packet_t *pkt) {
+    static uint64_t log_unlisted_ms, log_full_ms, log_refused_ms;
+    uint8_t node_key[32], disco_key[32];
+    if (!ml_tc_parse_meow_ping(pkt->data, pkt->len, node_key, disco_key)) {
+        return;   /* meowed (a server ignores it) or malformed */
+    }
+    const uint8_t *src = pkt->src_pubkey;
+    if (!ml_tailcat_client_allowed(ml, src)) {
+        if (tailcat_log_ok(&log_unlisted_ms)) {
+            ESP_LOGW(TAG, "Tailcat: meow from a key not in the allow list (%02x%02x%02x%02x...), ignored",
+                     src[0], src[1], src[2], src[3]);
+        }
+        return;
+    }
+
+    int idx = find_peer_by_key(ml, src);
+    if (idx >= 0 && ml->peers[idx].wg_peer_index >= 0) {
+        ml_peer_t *p = &ml->peers[idx];
+        if (memcmp(p->disco_key, disco_key, 32) != 0) {
+            /* A restarted client may bring a new disco key: path discovery needs it. */
+            memcpy(p->disco_key, disco_key, 32);
+            p->disco_shared_valid = false;
+        }
+        tailcat_send_meowed(ml, src);
+        /* A meow means a client process has (re)started, often with the same disco key, and it
+         * knows none of our UDP endpoints (they are not in the address). Tell it after meowed,
+         * so it already has us as a peer; it then probes them and can move off the relay.
+         * Clients stop meowing once answered, so this is a few packets per client start. */
+        if (!ml_at_socket_is_ready()) disco_send_call_me_maybe(ml, idx);
+        return;
+    }
+    /* A half-added entry (WireGuard refused it) is left inactive, so find_peer_by_key cannot
+     * see it: look through every slot, and start again with the same ID. */
+    uint32_t vpn_ip = 0;
+    if (idx >= 0) ml->peers[idx].active = false;
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        if ((ml->peers[i].vpn_ip & 0xFFFF0000u) == 0x647F0000u &&
+            memcmp(ml->peers[i].public_key, src, 32) == 0) {
+            vpn_ip = ml->peers[i].vpn_ip;
+            break;
+        }
+    }
+    if (!tailcat_has_room(ml)) {
+        if (tailcat_log_ok(&log_full_ms)) {
+            ESP_LOGW(TAG, "Tailcat: no free peer slot for an allowed client");
+        }
+        return;
+    }
+
+    /* Only this task touches it, and ml_peer_update_t is too big for the stack comfortably. */
+    static ml_peer_update_t u;
+    memset(&u, 0, sizeof(u));
+    u.action = ML_PEER_ADD;
+    u.vpn_ip = vpn_ip ? vpn_ip : ml_tailcat_alloc_vpn_ip(ml);
+    if (u.vpn_ip == 0) {
+        if (tailcat_log_ok(&log_full_ms)) ESP_LOGW(TAG, "Tailcat: out of client IDs until restart");
+        return;
+    }
+    memcpy(u.public_key, src, 32);
+    memcpy(u.disco_key, disco_key, 32);
+    snprintf(u.hostname, sizeof(u.hostname), "tailcat-%02x%02x%02x%02x", src[0], src[1], src[2], src[3]);
+    u.derp_region = ml->derp_home_region;
+    u.has_online = true;
+    u.online = true;
+
+    idx = add_peer(ml, &u);
+    if (idx < 0) {
+        if (tailcat_log_ok(&log_full_ms)) ESP_LOGW(TAG, "Tailcat: no room for client %s", u.hostname);
+        return;
+    }
+    if (ml->peers[idx].wg_peer_index < 0) {
+        /* Left inactive with its ID: the next meow retries with the same one. */
+        ml->peers[idx].active = false;
+        if (tailcat_log_ok(&log_refused_ms)) ESP_LOGW(TAG, "Tailcat: WireGuard refused client %s", u.hostname);
+        return;
+    }
+    ESP_LOGI(TAG, "Tailcat: client %s added", u.hostname);
+    tailcat_send_meowed(ml, src);
 }
 
 /* ============================================================================
@@ -2304,7 +2497,7 @@ void ml_wg_mgr_task(void *arg) {
     memset(pending_probes, 0, sizeof(pending_probes));
 
     /* Load cached peers from NVS for fast boot */
-    int cached = ml_peer_nvs_load_all(ml->peers, ML_MAX_PEERS);
+    int cached = ml->config.tailcat ? 0 : ml_peer_nvs_load_all(ml->peers, ML_MAX_PEERS);
     if (cached > 0) {
         ml->peer_count = cached;
         ESP_LOGI(TAG, "Pre-loaded %d cached peers from NVS", cached);

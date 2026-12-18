@@ -154,6 +154,18 @@ struct wireguard_peer {
 
 	struct wireguard_allowed_ip allowed_source_ips[WIREGUARD_MAX_SRC_IPS];
 
+#if LWIP_IPV6
+	// The peer's single IPv6 tunnel address (an exact /128), set with
+	// wireguardif_set_peer_ip6(). Kept apart from allowed_source_ips[] on
+	// purpose: those entries are IPv4 prefixes, and lwIP's ip_addr_netcmp()
+	// would compare the first word of an IPv6 entry as if it were IPv4.
+	// Inbound IPv6 is accepted only from this address and outbound IPv6 is
+	// sent only to the peer that owns it. ip6_valid false = no IPv6 for
+	// this peer (inbound IPv6 from it is dropped).
+	bool ip6_valid;
+	ip6_addr_t ip6;
+#endif
+
 	uint8_t public_key[WIREGUARD_PUBLIC_KEY_LEN];
 	uint8_t preshared_key[WIREGUARD_SESSION_KEY_LEN];
 

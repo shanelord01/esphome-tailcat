@@ -177,7 +177,7 @@ esp_err_t microlink_factory_reset(void) {
  * ========================================================================== */
 
 microlink_t *microlink_init(const microlink_config_t *config) {
-    if (!config || !config->auth_key) {
+    if (!config || (!config->auth_key && !config->tailcat)) {   /* Tailcat mode needs no auth key */
         ESP_LOGE(TAG, "Invalid config: auth_key required");
         return NULL;
     }
@@ -391,6 +391,13 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     if (!ml->derp_tx_queue || !ml->disco_rx_queue || !ml->wg_rx_queue ||
         !ml->stun_rx_queue || !ml->coord_cmd_queue || !ml->peer_update_queue) {
         ESP_LOGE(TAG, "Failed to create queues");
+        microlink_destroy(ml);
+        return NULL;
+    }
+
+    /* esphome-tailcat: Tailcat mode: pre-shared key, allow list, relay and address. */
+    if (ml->config.tailcat && ml_tailcat_init(ml) != ESP_OK) {
+        ESP_LOGE(TAG, "Tailcat setup failed");
         microlink_destroy(ml);
         return NULL;
     }
@@ -691,6 +698,8 @@ void microlink_destroy(microlink_t *ml) {
 
     /* Delete event group */
     if (ml->events) vEventGroupDelete(ml->events);
+
+    ml_tailcat_deinit(ml);   /* esphome-tailcat: frees the Tailcat state, wipes the PSK */
 
     /* Clear keys from memory */
     memset(ml->machine_private_key, 0, 32);

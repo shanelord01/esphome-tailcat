@@ -592,6 +592,36 @@ static err_t wireguardif_output(struct netif *netif, struct pbuf *q, const ip4_a
 	}
 }
 
+#if LWIP_IPV6
+// lwIP 2.2 renamed ip6_addr_cmp_zoneless to ip6_addr_zoneless_eq and keeps the
+// old name only as a deprecated alias. Use the new name, falling back on lwIP 2.1.
+#ifndef ip6_addr_zoneless_eq
+#define ip6_addr_zoneless_eq(a, b) ip6_addr_cmp_zoneless(a, b)
+#endif
+
+// IPv6 output for the WireGuard netif (netif->output_ip6). Sends only to the
+// peer whose IPv6 tunnel address is exactly ip6addr (see
+// wireguardif_set_peer_ip6). Multicast is dropped quietly (ERR_OK); an address no peer
+// owns is refused with ERR_RTE. Runs on the tcpip thread, like
+// wireguardif_output().
+static err_t wireguardif_output_ip6(struct netif *netif, struct pbuf *q, const ip6_addr_t *ip6addr) {
+	struct wireguard_device *device = (struct wireguard_device *)netif->state;
+	if (!device || !ip6addr) return ERR_ARG;
+	// lwIP's own multicast (router solicitations every few seconds once the netif has an
+	// address) has no peer to go to. Report success so nd6 does not retry it forever.
+	if (ip6_addr_ismulticast(ip6addr)) return ERR_OK;
+	for (int x = 0; x < WIREGUARD_MAX_PEERS; x++) {
+		struct wireguard_peer *peer = &device->peers[x];
+		if (peer->valid && peer->ip6_valid && ip6_addr_zoneless_eq(ip6addr, &peer->ip6)) {
+			return wireguardif_output_to_peer(netif, q, NULL, peer);
+		}
+	}
+	WG_DEBUG("[WG_OUTPUT6] no peer for %s\n", ip6addr_ntoa(ip6addr));
+	return ERR_RTE;
+}
+
+#endif /* LWIP_IPV6 */
+
 static void wireguardif_send_keepalive(struct wireguard_device *device, struct wireguard_peer *peer) {
 	// Send a NULL packet as a keep-alive
 	wireguardif_output_to_peer(device->netif, NULL, NULL, peer);
@@ -667,7 +697,7 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 	bool dest_ok = false;
 	int x;
 	uint32_t now;
-	uint16_t header_len = 0xFFFF;
+	uint32_t header_len = 0xFFFFFFFFu;   // 32 bits: an IPv6 total length can exceed 0xFFFF
 	uint32_t idx = data_hdr->receiver;
 
 	keypair = get_peer_keypair_for_idx(peer, idx);
@@ -757,9 +787,37 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 #endif /* LWIP_IPV4 */
 #if LWIP_IPV6
 							if (IPH_V(iphdr) == 6) {
-								// TODO: IPV6 support for route filtering
-								header_len = PP_NTOHS(IPH_LEN(iphdr));
-								dest_ok = true;
+								// Cryptokey routing for IPv6: accept the packet only if its
+								// source is this peer's IPv6 tunnel address (exact /128, see
+								// wireguardif_set_peer_ip6). Upstream accepted every IPv6 packet
+								// from any peer, so a peer could send as any address. The length
+								// is the 40-byte fixed header plus the Payload Length field
+								// (bytes 4-5); IPH_LEN reads bytes 2-3, which in IPv6 are part of
+								// the flow label. Computed in 32 bits: 40 + 65535 overflows u16.
+								// The destination must be unicast, and ICMPv6 Neighbour
+								// Discovery (types 133-137: RS, RA, NS, NA, Redirect) is
+								// dropped: a tunnel has no link layer, and a peer must not be
+								// able to push router adverts, redirects or multicast at the
+								// stack. Only an ND message directly after the fixed header is
+								// caught; lwIP's nd6 also requires hop limit 255 for these.
+								if (pbuf->tot_len >= IP6_HLEN) {
+									const struct ip6_hdr *ip6hdr = (const struct ip6_hdr *)pbuf->payload;
+									ip6_addr_t src6, dst6;
+									ip6_addr_copy_from_packed(src6, ip6hdr->src);
+									ip6_addr_copy_from_packed(dst6, ip6hdr->dest);
+									bool nd = false;
+									if (IP6H_NEXTH(ip6hdr) == IP6_NEXTH_ICMP6 && pbuf->tot_len > IP6_HLEN) {
+										u8_t icmp_type = ((const u8_t *)pbuf->payload)[IP6_HLEN];
+										nd = (icmp_type >= 133 && icmp_type <= 137);
+									}
+									if (peer->ip6_valid && ip6_addr_zoneless_eq(&src6, &peer->ip6)
+											&& !ip6_addr_ismulticast(&dst6) && !nd) {
+										header_len = (uint32_t)IP6_HLEN + (uint32_t)IP6H_PLEN(ip6hdr);
+										dest_ok = true;
+									} else {
+										WG_DEBUG("[WG_RX_IP] DROPPED: IPv6 src not this peer's, multicast dst or ND\n");
+									}
+								}
 							}
 #endif /* LWIP_IPV6 */
 							if (header_len <= pbuf->tot_len) {
@@ -1280,6 +1338,43 @@ err_t wireguardif_add_allowed_ip(struct netif *netif, u8_t peer_index,
 	return result;
 }
 
+#if LWIP_IPV6
+err_t wireguardif_set_peer_ip6(struct netif *netif, u8_t peer_index, const ip6_addr_t *ip6) {
+	struct wireguard_peer *peer;
+	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
+	if (result != ERR_OK) return result;
+	if (ip6) {
+		// Only a global or unique-local unicast address makes sense as a tunnel
+		// address. Link-local, loopback and multicast are refused.
+		if (ip6_addr_isany(ip6) || ip6_addr_ismulticast(ip6) || ip6_addr_islinklocal(ip6)
+				|| ip6_addr_isloopback(ip6)) {
+			return ERR_ARG;
+		}
+		// Two peers must never share an address: output would pick the first,
+		// and both could send as it.
+		struct wireguard_device *device = (struct wireguard_device *)netif->state;
+		for (int x = 0; x < WIREGUARD_MAX_PEERS; x++) {
+			const struct wireguard_peer *other = &device->peers[x];
+			if (other != peer && other->valid && other->ip6_valid
+					&& ip6_addr_zoneless_eq(ip6, &other->ip6)) {
+				return ERR_VAL;
+			}
+		}
+	}
+	// wireguardif_output_ip6 reads these on the tcpip thread with no lock, so the
+	// caller must hold the tcpip core lock or run on the tcpip thread (see the
+	// header). The inbound reader runs on the task that feeds
+	// wireguardif_network_rx; call from that task too, or while it is blocked.
+	peer->ip6_valid = false;
+	if (ip6) {
+		ip6_addr_copy(peer->ip6, *ip6);
+		ip6_addr_clear_zone(&peer->ip6);
+		peer->ip6_valid = true;
+	}
+	return ERR_OK;
+}
+#endif /* LWIP_IPV6 */
+
 err_t wireguardif_set_upstream_netif(struct netif *wg_netif,
                                       const struct netif *upstream) {
 	if (!wg_netif || !wg_netif->state) return ERR_ARG;
@@ -1610,6 +1705,9 @@ err_t wireguardif_init(struct netif *netif) {
 						netif->name[0] = 'w';
 						netif->name[1] = 'g';
 						netif->output = wireguardif_output;
+#if LWIP_IPV6
+						netif->output_ip6 = wireguardif_output_ip6;   // exact-/128 peer match, see wireguardif_set_peer_ip6
+#endif
 						netif->linkoutput = NULL;
 						netif->hwaddr_len = 0;
 						netif->mtu = WIREGUARDIF_MTU;
@@ -1658,6 +1756,9 @@ err_t wireguardif_init(struct netif *netif) {
 								netif->name[0] = 'w';
 								netif->name[1] = 'g';
 								netif->output = wireguardif_output;
+#if LWIP_IPV6
+								netif->output_ip6 = wireguardif_output_ip6;   // exact-/128 peer match, see wireguardif_set_peer_ip6
+#endif
 								netif->linkoutput = NULL;
 								netif->hwaddr_len = 0;
 								netif->mtu = WIREGUARDIF_MTU;

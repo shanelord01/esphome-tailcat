@@ -126,6 +126,20 @@ err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip
 err_t wireguardif_add_allowed_ip(struct netif *netif, u8_t peer_index,
                                   const ip_addr_t *ip, const ip_addr_t *mask);
 
+#if LWIP_IPV6
+// Give an existing peer its IPv6 tunnel address (one exact /128). From then on
+// IPv6 packets from the peer are accepted only with this source address, and
+// IPv6 sent through the interface to this address goes to this peer. Call it
+// right after wireguardif_add_peer(), before the peer can carry traffic.
+// Passing NULL removes the address (IPv6 from the peer is then dropped).
+// Must run on the tcpip thread or with the tcpip core lock held, from the task
+// that feeds wireguardif_network_rx (or while that task is blocked), because
+// both packet paths read the address without a lock.
+// Returns ERR_ARG for link-local, loopback, multicast or unspecified addresses,
+// ERR_VAL if another peer already holds the address.
+err_t wireguardif_set_peer_ip6(struct netif *netif, u8_t peer_index, const ip6_addr_t *ip6);
+#endif
+
 // Pin the WG UDP socket to a specific upstream netif (typically the STA).
 // Without this, when netif_default is flipped to the WG netif (for exit-node
 // routing) the encapsulated UDP packets loop back into the WG tunnel. Calling

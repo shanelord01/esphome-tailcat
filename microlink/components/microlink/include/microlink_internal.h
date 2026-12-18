@@ -27,6 +27,7 @@
 #include "mbedtls/entropy.h"
 #include "mbedtls/ctr_drbg.h"
 #include "esp_heap_caps.h"
+#include "lwip/err.h"
 /* Forward-declare esp_tls_t so we can hold a pointer without pulling in
  * the full esp_tls.h header (esp-tls REQUIRES added in CMakeLists). */
 struct esp_tls;
@@ -769,6 +770,15 @@ struct microlink_s {
     /* Debug flags (bitmask from NVS, checked at runtime for verbose logging) */
     uint8_t debug_flags;  /* bit 0: DISCO, bit 1: WG, bit 2: DERP, bit 3: coord */
 
+    /* esphome-tailcat: Tailcat mode (config.tailcat), see src/ml_tailcat.c. Set once by
+     * ml_tailcat_init() in microlink_init() and read-only afterwards, except
+     * tailcat_next_vpn_ip (wg_mgr task only). */
+    uint8_t tailcat_psk[32];        /* WireGuard pre-shared key, kept in NVS */
+    uint8_t tailcat_ip6[16];        /* our tunnel address (tcAddrForKey of the node key) */
+    char *tailcat_address;          /* "tc..." address (PSRAM), NULL until known */
+    uint8_t (*tailcat_allow)[32];   /* own copy of config.tailcat_allow (PSRAM) */
+    uint32_t tailcat_next_vpn_ip;   /* internal IPv4 IDs for Tailcat clients, see ml_tailcat.c */
+
 #ifdef CONFIG_ML_ZERO_COPY_WG
     /* Zero-copy WG: raw PCB replaces disco_sock4 BSD socket */
     ml_zerocopy_t zc;
@@ -812,6 +822,17 @@ void ml_bind_sock_to_upstream(microlink_t *ml, int fd);
 
 /* ml_wg_mgr.c */
 void ml_wg_mgr_task(void *arg);
+
+/* esphome-tailcat: Tailcat mode (src/ml_tailcat.c) */
+esp_err_t ml_tailcat_init(microlink_t *ml);          /* microlink_init(): PSK, address */
+void ml_tailcat_deinit(microlink_t *ml);
+void ml_tailcat_coord_run(microlink_t *ml);          /* coord task body; returns on shutdown */
+bool ml_tailcat_client_allowed(const microlink_t *ml, const uint8_t key[32]);
+uint32_t ml_tailcat_alloc_vpn_ip(microlink_t *ml);   /* wg_mgr task only */
+struct pbuf;
+struct netif;
+err_t ml_tailcat_netif_input(struct pbuf *p, struct netif *inp);   /* WG netif input: IPv6 only */
+void ml_tailcat_set_route_netif(struct netif *netif);              /* tcpip thread only */
 void ml_wg_mgr_send_cmm(microlink_t *ml, uint32_t peer_vpn_ip);
 esp_err_t ml_wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip);
 bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip);
