@@ -1,0 +1,61 @@
+# Tailscale client on an ESP32-S3 with 8 MB octal PSRAM: the device joins your tailnet.
+#
+# secrets.yaml needs:
+#   wifi_ssid: "..."
+#   wifi_password: "..."
+#   tailscale_auth_key: "tskey-auth-..."   # from the Tailscale admin console
+
+esphome:
+  name: tailscale-demo
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_SPIRAM_USE_MALLOC: y
+      CONFIG_LWIP_MAX_SOCKETS: "24"
+      CONFIG_LWIP_TCPIP_TASK_STACK_SIZE: "6144"
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+external_components:
+  - source: github://shanelord01/esphome-tailcat
+    components: [tailscale]
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+logger:
+
+web_server:
+  port: 80
+
+time:
+  - platform: sntp
+    id: tailscale_time
+
+tailscale:
+  hostname: tailscale-demo
+  auth_key: !secret tailscale_auth_key
+
+binary_sensor:
+  - platform: tailscale
+    connected:
+      name: "VPN Connected"
+
+text_sensor:
+  - platform: tailscale
+    ip_address:
+      name: "VPN IP"
+
+switch:
+  - platform: tailscale
+    vpn_enabled:
+      name: "VPN Enabled"
+      restore_mode: RESTORE_DEFAULT_ON
