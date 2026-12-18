@@ -42,7 +42,8 @@ static const char *TAG = "ml_tailcat";
 #define TC_MAP_URL            "https://tailcat.dev/derpmap.json"
 #define TC_MAP_MAX_BYTES      (64 * 1024)   /* PSRAM; the map was 1.4 KB in Dec 2026 */
 #define TC_MAP_TIMEOUT_MS     3000          /* per connect/read */
-#define TC_MAP_DEADLINE_MS    9000          /* whole fetch after DNS: microlink_stop waits 15 s */
+#define TC_MAP_DEADLINE_MS    9000          /* headers and body, after connect */
+#define TC_MAP_READ_CHUNK     1024          /* per read call, so the deadline is checked often */
 #define TC_MAP_TASK_STACK     8192          /* TLS handshake; internal RAM (it writes NVS) */
 #define TC_MAP_RECHECK_MS     (6ULL * 3600 * 1000)
 #define TC_MAP_RETRY_MS       (60ULL * 1000)   /* no region yet and the fetch failed */
@@ -203,11 +204,17 @@ static int tc_fetch_map(microlink_t *ml, ml_derp_region_t *regions, int max, uin
 
     int count = -1;
     char *body = NULL;
-    /* The name lookup inside open has the resolver's own limit, as every DNS lookup of
-     * microlink does. Connect, TLS and each read have TC_MAP_TIMEOUT_MS, and the whole read
-     * stops at TC_MAP_DEADLINE_MS or as soon as the instance is stopping. */
+    /* Bounds, for microlink_stop's 15 s wait: the name lookup inside open has the resolver's
+     * own limit, as every DNS lookup of microlink does. Each socket receive (TLS handshake,
+     * headers, body) has TC_MAP_TIMEOUT_MS. The body is read in TC_MAP_READ_CHUNK pieces and
+     * stops once TC_MAP_DEADLINE_MS have passed since the connection opened. tailcat.dev sends
+     * Content-Length (checked Dec 2026), which the completeness check below relies on.
+     * Between steps a stopping instance ends the fetch. A server trickling bytes could still
+     * hold one step: tailcat.dev is TLS-verified, and an overrun stop leaks the instance
+     * rather than freeing it under this task. */
     if (esp_http_client_open(client, 0) != ESP_OK) goto out;
-    uint64_t deadline = ml_get_time_ms() + TC_MAP_DEADLINE_MS;
+    uint64_t deadline = ml_get_time_ms() + TC_MAP_DEADLINE_MS;   /* headers and body */
+    if (xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST) goto out;
     if (esp_http_client_fetch_headers(client) < 0) goto out;
     int status = esp_http_client_get_status_code(client);
     if (status != 200) {
@@ -221,7 +228,8 @@ static int tc_fetch_map(microlink_t *ml, ml_derp_region_t *regions, int max, uin
         if (ml_get_time_ms() > deadline || (xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
             goto out;
         }
-        int n = esp_http_client_read(client, body + len, TC_MAP_MAX_BYTES - len);
+        int room = TC_MAP_MAX_BYTES - len;
+        int n = esp_http_client_read(client, body + len, room < TC_MAP_READ_CHUNK ? room : TC_MAP_READ_CHUNK);
         if (n < 0) goto out;
         if (n == 0) break;
         len += n;
