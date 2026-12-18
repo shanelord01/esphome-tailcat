@@ -143,6 +143,16 @@ struct wireguard_peer {
 	bool valid; // Is this peer initialised?
 	bool active; // Should we be actively trying to connect?
 
+	// esphome-tailcat: which local static key of the device this peer talks to.
+	// 0 = the device key (wireguard_device_init), 1 = the second identity
+	// (wireguard_device_set_identity). Fixed by wireguard_peer_init: every handshake with
+	// this peer uses that identity only, and an initiation addressed to the other identity
+	// is refused for this peer.
+	uint8_t identity;
+	// esphome-tailcat: true = the peer carries IPv6 only. It has no IPv4 allowed IP,
+	// is never chosen for IPv4 output, and any IPv4 it sends is dropped after decryption.
+	bool ipv6_only;
+
 	// This is the configured IP of the peer (endpoint)
 	ip_addr_t connect_ip;
 	u16_t connect_port;
@@ -225,6 +235,21 @@ struct wireguard_peer {
 	uint8_t handshake_attempts;
 };
 
+// esphome-tailcat: a second local static key on the same device, so one interface and
+// one UDP socket can serve two networks that must not share a key. See
+// wireguard_device_set_identity().
+#define WIREGUARD_IDENTITY_DEVICE	0
+#define WIREGUARD_IDENTITY_SECOND	1
+#define WIREGUARD_MAX_IDENTITIES	2
+struct wireguard_identity {
+	bool valid;
+	uint8_t public_key[WIREGUARD_PUBLIC_KEY_LEN];
+	uint8_t private_key[WIREGUARD_PRIVATE_KEY_LEN];
+	// Precalculated as for the device key (5.4.4, 5.4.7)
+	uint8_t label_cookie_key[WIREGUARD_SESSION_KEY_LEN];
+	uint8_t label_mac1_key[WIREGUARD_SESSION_KEY_LEN];
+};
+
 struct wireguard_device {
 	// Maybe have a "Device private" member to abstract these?
 	struct netif *netif;
@@ -239,6 +264,9 @@ struct wireguard_device {
 	// Precalculated
  	uint8_t label_cookie_key[WIREGUARD_SESSION_KEY_LEN];
 	uint8_t label_mac1_key[WIREGUARD_SESSION_KEY_LEN];
+
+	// Identity 1 (identity 0 is the key above). valid false = not configured.
+	struct wireguard_identity second;
 
 	// List of peers associated with this device
  	struct wireguard_peer peers[WIREGUARD_MAX_PEERS];
@@ -315,7 +343,13 @@ struct message_transport_data {
 // Initialise the WireGuard system - need to call this before anything else
 void wireguard_init();
 bool wireguard_device_init(struct wireguard_device *device, const uint8_t *private_key);
-bool wireguard_peer_init(struct wireguard_device *device, struct wireguard_peer *peer, const uint8_t *public_key, const uint8_t *preshared_key);
+/* identity: WIREGUARD_IDENTITY_DEVICE or WIREGUARD_IDENTITY_SECOND (must be configured). */
+bool wireguard_peer_init(struct wireguard_device *device, struct wireguard_peer *peer, const uint8_t *public_key, const uint8_t *preshared_key, uint8_t identity);
+/* Configure identity 1 from a private key. Refused (false) when the key is invalid, equals the
+ * device key, or a valid peer already uses identity 1. The private key is clamped and kept. */
+bool wireguard_device_set_identity(struct wireguard_device *device, const uint8_t *private_key);
+/* true when identity is 0 with a valid device, or 1 and configured. */
+bool wireguard_identity_valid(const struct wireguard_device *device, uint8_t identity);
 
 struct wireguard_peer *peer_alloc(struct wireguard_device *device);
 uint8_t wireguard_peer_index(struct wireguard_device *device, struct wireguard_peer *peer);
@@ -343,16 +377,18 @@ bool wireguard_check_replay(struct wireguard_keypair *keypair, uint64_t seq);
 
 uint8_t wireguard_get_message_type(const uint8_t *data, size_t len);
 
-struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_device *device, struct message_handshake_initiation *msg);
+/* identity: the local identity whose mac1 matched (wireguard_check_mac1). Only a peer bound to it is accepted. */
+struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_device *device, uint8_t identity, struct message_handshake_initiation *msg);
 bool wireguard_process_handshake_response(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_response *src);
 bool wireguard_process_cookie_message(struct wireguard_device *device, struct wireguard_peer *peer, struct message_cookie_reply *src);
 
 bool wireguard_create_handshake_initiation(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_initiation *dst);
 bool wireguard_create_handshake_response(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_response *dst);
-void wireguard_create_cookie_reply(struct wireguard_device *device, struct message_cookie_reply *dst, const uint8_t *mac1, uint32_t index, uint8_t *source_addr_port, size_t source_length);
+void wireguard_create_cookie_reply(struct wireguard_device *device, uint8_t identity, struct message_cookie_reply *dst, const uint8_t *mac1, uint32_t index, uint8_t *source_addr_port, size_t source_length);
 
 
-bool wireguard_check_mac1(struct wireguard_device *device, const uint8_t *data, size_t len, const uint8_t *mac1);
+/* mac1 is keyed from the receiver's public key, so this also tells which local identity a message was sent to. */
+bool wireguard_check_mac1(struct wireguard_device *device, uint8_t identity, const uint8_t *data, size_t len, const uint8_t *mac1);
 bool wireguard_check_mac2(struct wireguard_device *device, const uint8_t *data, size_t len, uint8_t *source_addr_port, size_t source_length, const uint8_t *mac2);
 
 bool wireguard_expired(uint32_t created_millis, uint32_t valid_seconds);

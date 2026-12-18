@@ -955,14 +955,17 @@ static size_t get_source_addr_port(const ip_addr_t *addr, u16_t port, uint8_t *b
 	return result;
 }
 
-static void wireguardif_send_handshake_cookie(struct wireguard_device *device, const uint8_t *mac1, uint32_t index, const ip_addr_t *addr, u16_t port) {
+static void wireguardif_send_handshake_cookie(struct wireguard_device *device, uint8_t identity, const uint8_t *mac1, uint32_t index, const ip_addr_t *addr, u16_t port) {
 	struct message_cookie_reply packet;
 	struct pbuf *pbuf = NULL;
 	err_t err = ERR_OK;
 	uint8_t source_buf[18];
 	size_t source_len = get_source_addr_port(addr, port, source_buf, sizeof(source_buf));
 
-	wireguard_create_cookie_reply(device, &packet, mac1, index, source_buf, source_len);
+	wireguard_create_cookie_reply(device, identity, &packet, mac1, index, source_buf, source_len);
+	if (packet.type != MESSAGE_COOKIE_REPLY) {
+		return; // esphome-tailcat: identity not configured, nothing to send
+	}
 
 	// Send this packet out!
 	pbuf = pbuf_alloc(PBUF_TRANSPORT, sizeof(struct message_cookie_reply), PBUF_RAM);
@@ -975,15 +978,29 @@ static void wireguardif_send_handshake_cookie(struct wireguard_device *device, c
 	}
 }
 
-static bool wireguardif_check_initiation_message(struct wireguard_device *device, struct message_handshake_initiation *msg, const ip_addr_t *addr, u16_t port) {
+/* esphome-tailcat: mac1 is keyed from the receiver's public key, so it also says which local
+ * identity a handshake message was sent to. Returns that identity, or -1 when neither matches. */
+static int wireguardif_mac1_identity(struct wireguard_device *device, const uint8_t *data, size_t len, const uint8_t *mac1) {
+	uint8_t id;
+	for (id = 0; id < WIREGUARD_MAX_IDENTITIES; id++) {
+		if (wireguard_check_mac1(device, id, data, len, mac1)) {
+			return id;
+		}
+	}
+	return -1;
+}
+
+static bool wireguardif_check_initiation_message(struct wireguard_device *device, struct message_handshake_initiation *msg, const ip_addr_t *addr, u16_t port, uint8_t *identity_out) {
 	bool result = false;
 	uint8_t *data = (uint8_t *)msg;
 	uint8_t source_buf[18];
 	size_t source_len;
 	// We received an initiation packet check it is valid
 
-	if (wireguard_check_mac1(device, data, sizeof(struct message_handshake_initiation) - (2 * WIREGUARD_COOKIE_LEN), msg->mac1)) {
+	int identity = wireguardif_mac1_identity(device, data, sizeof(struct message_handshake_initiation) - (2 * WIREGUARD_COOKIE_LEN), msg->mac1);
+	if (identity >= 0) {
 		// mac1 is valid!
+		*identity_out = (uint8_t)identity;
 		if (!wireguard_is_under_load()) {
 			// If we aren't under load we only need mac1 to be correct
 			result = true;
@@ -997,7 +1014,7 @@ static bool wireguardif_check_initiation_message(struct wireguard_device *device
 				// mac2 is invalid (cookie may have expired) or not present
 				// 5.3 Denial of Service Mitigation & Cookies
 				// If the responder receives a message with a valid msg.mac1 yet with an invalid msg.mac2, and is under load, it may respond with a cookie reply message
-				wireguardif_send_handshake_cookie(device, msg->mac1, msg->sender, addr, port);
+				wireguardif_send_handshake_cookie(device, (uint8_t)identity, msg->mac1, msg->sender, addr, port);
 			}
 		}
 
@@ -1014,7 +1031,8 @@ static bool wireguardif_check_response_message(struct wireguard_device *device, 
 	size_t source_len;
 	// We received an initiation packet check it is valid
 
-	if (wireguard_check_mac1(device, data, sizeof(struct message_handshake_response) - (2 * WIREGUARD_COOKIE_LEN), msg->mac1)) {
+	int identity = wireguardif_mac1_identity(device, data, sizeof(struct message_handshake_response) - (2 * WIREGUARD_COOKIE_LEN), msg->mac1);
+	if (identity >= 0) {
 		// mac1 is valid!
 		if (!wireguard_is_under_load()) {
 			// If we aren't under load we only need mac1 to be correct
@@ -1029,7 +1047,7 @@ static bool wireguardif_check_response_message(struct wireguard_device *device, 
 				// mac2 is invalid (cookie may have expired) or not present
 				// 5.3 Denial of Service Mitigation & Cookies
 				// If the responder receives a message with a valid msg.mac1 yet with an invalid msg.mac2, and is under load, it may respond with a cookie reply message
-				wireguardif_send_handshake_cookie(device, msg->mac1, msg->sender, addr, port);
+				wireguardif_send_handshake_cookie(device, (uint8_t)identity, msg->mac1, msg->sender, addr, port);
 			}
 		}
 
@@ -1070,10 +1088,11 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 				(unsigned long)msg_initiation->sender);
 
 			// Check mac1 (and optionally mac2) are correct - note it may internally generate a cookie reply packet
-			if (wireguardif_check_initiation_message(device, msg_initiation, addr, port)) {
+			uint8_t identity = WIREGUARD_IDENTITY_DEVICE;
+			if (wireguardif_check_initiation_message(device, msg_initiation, addr, port, &identity)) {
 				ESP_LOGI(TAG, "[WG_RX] Initiation MAC check PASSED");
 
-				peer = wireguard_process_initiation_message(device, msg_initiation);
+				peer = wireguard_process_initiation_message(device, identity, msg_initiation);
 				if (peer) {
 					ESP_LOGI(TAG, "[WG_RX] Initiation processed OK, sending response");
 					// Update the peer location
@@ -1407,7 +1426,8 @@ err_t wireguardif_add_peer(struct netif *netif, struct wireguardif_peer *p, u8_t
 			peer = peer_alloc(device);
 			if (peer) {
 
-				if (wireguard_peer_init(device, peer, public_key, p->preshared_key)) {
+				if (wireguard_peer_init(device, peer, public_key, p->preshared_key, p->identity)) {
+					peer->ipv6_only = p->ipv6_only; // esphome-tailcat
 
 					peer->connect_ip = p->endpoint_ip;
 					peer->connect_port = p->endport_port;
@@ -1418,7 +1438,10 @@ err_t wireguardif_add_peer(struct netif *netif, struct wireguardif_peer *p, u8_t
 					} else {
 						peer->keepalive_interval = p->keep_alive;
 					}
-					peer_add_ip(peer, p->allowed_ip, p->allowed_mask);
+					if (!p->ipv6_only || IP_IS_V6(&p->allowed_ip)) {
+						// esphome-tailcat: an IPv6-only peer never gets the 0.0.0.0/0 default
+						peer_add_ip(peer, p->allowed_ip, p->allowed_mask);
+					}
 					memcpy(peer->greatest_timestamp, p->greatest_timestamp, sizeof(peer->greatest_timestamp));
 
 					result = ERR_OK;
@@ -1811,6 +1834,14 @@ void wireguardif_peer_init(struct wireguardif_peer *peer) {
 	ip_addr_set_any(0, &peer->allowed_mask);
 	memset(peer->greatest_timestamp, 0, sizeof(peer->greatest_timestamp));
 	peer->preshared_key = NULL;
+}
+
+err_t wireguardif_set_identity(struct netif *netif, const uint8_t *private_key) {
+	if (!netif || !netif->state || !private_key) {
+		return ERR_ARG;
+	}
+	struct wireguard_device *device = (struct wireguard_device *)netif->state;
+	return wireguard_device_set_identity(device, private_key) ? ERR_OK : ERR_VAL;
 }
 
 void wireguardif_set_derp_output(struct netif *netif, wireguard_derp_output_fn fn, void *ctx) {
