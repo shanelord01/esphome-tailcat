@@ -575,6 +575,9 @@ void ml_relay_tx_task(void *arg) {
             last_heartbeat_ms = loop_start;
         }
 
+        /* esphome-tailcat: per-relay housekeeping (Tailcat's; NULL for the tailnet). */
+        if (r->tick) r->tick(r);
+
         /* ---- Periodic status logging (always, even when disconnected) ---- */
         {
             uint64_t now_ms = loop_start;
@@ -813,6 +816,7 @@ void ml_relay_init(ml_relay_t *r, microlink_t *ml, uint8_t id, ml_derp_conn_t *c
     r->node_public = node_public;
     r->node_private = node_private;
     r->id = id;
+    r->tick = NULL;
 }
 
 /* Drop the saved TLS session (see ml_derp_conn_t). Safe to call when none. */
@@ -980,7 +984,8 @@ static esp_err_t relay_connect(ml_relay_t *r) {
     /* The relay's certificate is checked against the ESP-IDF bundle unless
      * the application turned it off (self-hosted relay with a private CA).
      * The hostname for the check is set below (SNI). */
-    if (ml->config.derp_tls_verify) {
+    /* esphome-tailcat: derp_tls_verify is for the tailnet's relay; Tailcat's always verifies. */
+    if (ml->config.derp_tls_verify || r->id != ML_RELAY_TAILNET) {
         mbedtls_ssl_conf_authmode(&r->conn->ssl_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
         esp_crt_bundle_attach(&r->conn->ssl_conf);
     } else {

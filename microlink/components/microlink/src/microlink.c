@@ -769,6 +769,7 @@ esp_err_t microlink_rebind(microlink_t *ml) {
      * fresh handshake (it watches ML_EVT_DERP_RECONNECT directly). */
     xEventGroupClearBits(ml->events, ML_EVT_DERP_CONNECTED);
     xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
+    ml_tailcat_rebind(ml);   /* esphome-tailcat: its own relay (no-op if off) */
 
     return ESP_OK;
 }
@@ -913,7 +914,8 @@ esp_err_t microlink_send(microlink_t *ml, uint32_t dest_vpn_ip,
 
     /* Find peer by VPN IP */
     for (int i = 0; i < ml->peer_count; i++) {
-        if (ml->peers[i].vpn_ip == dest_vpn_ip && ml->peers[i].active) {
+        if (ml->peers[i].vpn_ip == dest_vpn_ip && ml->peers[i].active &&
+            ml->peers[i].kind == ML_PEER_KIND_TAILNET) {   /* esphome-tailcat */
             /* TODO: Route through WireGuard tunnel */
             /* For now, queue via DERP as fallback */
             return ml_derp_queue_send(ml, ml->peers[i].public_key, data, len);

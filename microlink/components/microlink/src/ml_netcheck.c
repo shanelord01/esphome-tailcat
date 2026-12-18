@@ -173,7 +173,9 @@ static void drain_replies(microlink_t *ml, int sock, struct nc_probe *probes, in
 
 uint16_t ml_netcheck_pick_best_derp(microlink_t *ml) {
     if (!ml || ml->derp_region_count == 0) return 0;
-    for (int i = 0; i < ML_MAX_DERP_REGIONS; i++) ml->derp_rtt_ms[i] = 0;
+    /* Slots past the map are cleared here; the measured ones are written only once the
+     * probes are done, as before, so readers never see a half-made snapshot. */
+    for (int i = ml->derp_region_count; i < ML_MAX_DERP_REGIONS; i++) ml->derp_rtt_ms[i] = 0;
     return ml_netcheck_pick_best_in(ml, ml->derp_regions, ml->derp_region_count, ml->derp_rtt_ms);
 }
 

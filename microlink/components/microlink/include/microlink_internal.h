@@ -527,6 +527,7 @@ typedef struct ml_relay {
     const uint8_t *node_public;         /* login key for ClientInfo */
     const uint8_t *node_private;
     uint8_t id;                         /* ML_RELAY_*: tags received packets */
+    void (*tick)(struct ml_relay *r);   /* each writer loop (~50 ms) if set */
 } ml_relay_t;
 
 /* ============================================================================
@@ -856,7 +857,9 @@ void ml_tailcat_stop(microlink_t *ml);               /* microlink_stop: wake its
 void ml_tailcat_deinit(microlink_t *ml);             /* microlink_destroy */
 bool ml_tailnet_enabled(const microlink_t *ml);      /* false only for Tailcat alone */
 void ml_tailcat_coord_run(microlink_t *ml);          /* coord task body without a tailnet */
-void ml_tailcat_coord_tick(microlink_t *ml);         /* each coord loop with a tailnet */
+void ml_tailcat_rebind(microlink_t *ml);             /* network changed: redial its relay */
+void ml_tailcat_keys_lock(microlink_t *ml);          /* peer key/kind/active (no-op if off) */
+void ml_tailcat_keys_unlock(microlink_t *ml);
 ml_relay_t *ml_relay_for_key(microlink_t *ml, const uint8_t key[32]);
 bool ml_tailcat_relay_target(ml_relay_t *r, const char **host, int *port);
 struct pbuf;

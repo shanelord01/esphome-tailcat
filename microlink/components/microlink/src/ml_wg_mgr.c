@@ -522,8 +522,8 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
      * generic 1420. Safe to write here: the netif is not in lwip's list yet. */
     netif->mtu = ML_WG_MTU;
     /* esphome-tailcat: the netif is spliced in by hand (not netif_add), so mtu6 would stay 0
-     * until the first link-down; IPv6 output and the TCP MSS use it. */
-    netif->mtu6 = netif->mtu;
+     * until the first link-down; Tailcat's IPv6 output and TCP MSS use it. */
+    if (ml->tc) netif->mtu6 = netif->mtu;
 
     /* Set IP addresses: our VPN IP (or temporary until we get one).
      * esphome-tailcat: Tailcat alone has no IPv4 at all (0.0.0.0, so no IPv4 route ever picks
@@ -666,9 +666,12 @@ static const uint8_t *own_disco_public(const microlink_t *ml, const ml_peer_t *p
     return (p->kind == ML_PEER_KIND_TAILCAT && ml->tc) ? ml->tc->disco_public : ml->disco_public_key;
 }
 
+/* esphome-tailcat: tailnet peers only. A Tailcat client's internal ID is not an address,
+ * and a tailnet with custom prefixes could use the same number. */
 static int find_peer_by_ip(microlink_t *ml, uint32_t vpn_ip) {
     for (int i = 0; i < ml->peer_count; i++) {
-        if (ml->peers[i].active && ml->peers[i].vpn_ip == vpn_ip) {
+        if (ml->peers[i].active && ml->peers[i].kind == ML_PEER_KIND_TAILNET &&
+            ml->peers[i].vpn_ip == vpn_ip) {
             return i;
         }
     }
@@ -953,13 +956,18 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
 
     ml_peer_t *p = &ml->peers[idx];
     p->vpn_ip = update->vpn_ip;
+    /* esphome-tailcat: ml_relay_for_key reads key, kind and active from other tasks; they
+     * change together so a reused slot never sends one network's packet on the other's
+     * relay. No-op without Tailcat. */
+    ml_tailcat_keys_lock(ml);
     memcpy(p->public_key, update->public_key, 32);
+    p->kind = update->kind;
+    p->active = true;
+    ml_tailcat_keys_unlock(ml);
     memcpy(p->disco_key, update->disco_key, 32);
     strncpy(p->hostname, update->hostname, sizeof(p->hostname) - 1);
     p->hostname[sizeof(p->hostname) - 1] = '\0';
     p->derp_region = update->derp_region;
-    p->kind = update->kind;   /* esphome-tailcat: before active, ml_relay_for_key reads both */
-    p->active = true;
 
     /* Copy endpoints */
     p->endpoint_count = update->endpoint_count;

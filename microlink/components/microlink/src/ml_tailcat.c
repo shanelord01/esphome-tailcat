@@ -19,9 +19,10 @@
  *  - A client sends a "meow" over that relay. If its node key is in config.tailcat_allow, the
  *    wg_mgr task adds it as a Tailcat client (ML_PEER_KIND_TAILCAT: IPv6 only, the pre-shared
  *    key, the Tailcat identity) and answers "meowed". Anyone else gets no answer.
- *  - The coord task keeps Tailcat going: with a tailnet each loop calls ml_tailcat_coord_tick,
- *    without one ml_tailcat_coord_run is the whole task. Once the relay is up, the "tc..."
- *    address goes to the serial console. The address holds the pre-shared key, so it never
+ *  - Its relay's writer task keeps Tailcat going (ml_tailcat_relay_tick, each loop), so a
+ *    stalled control plane never holds it up. Without a tailnet ml_tailcat_coord_run is the
+ *    whole coord task (STUN). Once the relay is up, the "tc..." address goes to the serial
+ *    console. The address holds the pre-shared key, so it never
  *    goes to the logger (whose output also reaches the web server and the API).
  */
 #include "ml_tailcat.h"
@@ -130,9 +131,11 @@ esp_err_t ml_tailcat_init(microlink_t *ml) {
 
     tc->tx_queue = xQueueCreate(ML_DERP_TX_QUEUE_DEPTH, sizeof(ml_derp_tx_item_t));
     tc->events = xEventGroupCreate();
-    if (!tc->tx_queue || !tc->events) goto fail_mem;
+    tc->keys_lock = xSemaphoreCreateMutex();
+    if (!tc->tx_queue || !tc->events || !tc->keys_lock) goto fail_mem;
     ml_relay_init(&tc->relay, ml, ML_RELAY_TAILCAT, &tc->conn, tc->tx_queue, tc->events,
                   tc->wg_public, tc->wg_private);
+    tc->relay.tick = ml_tailcat_relay_tick;
 
     /* The relay region and the address (ml_tailcat_region.c). */
     esp_err_t err = ml_tc_region_init(ml);
@@ -195,6 +198,7 @@ void ml_tailcat_deinit(microlink_t *ml) {
     }
     if (tc->tx_queue) vQueueDelete(tc->tx_queue);
     if (tc->lock) vSemaphoreDelete(tc->lock);
+    if (tc->keys_lock) vSemaphoreDelete(tc->keys_lock);
     if (tc->events) vEventGroupDelete(tc->events);
     if (tc->address) {
         memset(tc->address, 0, ML_TC_ADDRESS_MAX);
@@ -247,16 +251,44 @@ bool ml_tailcat_relay_target(ml_relay_t *r, const char **host, int *port) {
 /* A Tailcat client's packets go on the Tailcat relay, everything else on the tailnet's.
  * Keys are unique across the two kinds: the meow handler refuses a key a tailnet peer has.
  * Called from several tasks: reads the peer table the way upstream's wg_derp_output_cb does. */
+/* The relay a packet to `key` goes out on. A key of an active peer goes on that peer's
+ * network's relay. A key only a removed Tailcat client had is dropped (NULL): sending it on
+ * the tailnet's relay would tie the two identities together. Any other key goes on the
+ * tailnet's relay, as upstream. Called from several tasks (tcpip, wg_mgr, coord). */
 ml_relay_t *ml_relay_for_key(microlink_t *ml, const uint8_t key[32]) {
-    if (ml->tc && key) {
-        for (int i = 0; i < ML_MAX_PEERS; i++) {
-            const ml_peer_t *p = &ml->peers[i];
-            if (p->kind == ML_PEER_KIND_TAILCAT && memcmp(p->public_key, key, 32) == 0) {
-                return &ml->tc->relay;
-            }
+    if (!ml->tc || !key) return &ml->derp_relay;
+    ml_relay_t *r = &ml->derp_relay;
+    bool stale_tailcat = false;
+    xSemaphoreTake(ml->tc->keys_lock, portMAX_DELAY);
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        const ml_peer_t *p = &ml->peers[i];
+        if (memcmp(p->public_key, key, 32) != 0) continue;
+        if (p->active) {
+            r = p->kind == ML_PEER_KIND_TAILCAT ? &ml->tc->relay : &ml->derp_relay;
+            stale_tailcat = false;
+            break;
         }
+        if (p->kind == ML_PEER_KIND_TAILCAT) stale_tailcat = true;
     }
-    return &ml->derp_relay;
+    xSemaphoreGive(ml->tc->keys_lock);
+    return stale_tailcat ? NULL : r;
+}
+
+void ml_tailcat_keys_lock(microlink_t *ml) {
+    if (ml->tc) xSemaphoreTake(ml->tc->keys_lock, portMAX_DELAY);
+}
+
+void ml_tailcat_keys_unlock(microlink_t *ml) {
+    if (ml->tc) xSemaphoreGive(ml->tc->keys_lock);
+}
+
+void ml_tailcat_rebind(microlink_t *ml) {
+    struct ml_tailcat *tc = ml->tc;
+    if (!tc) return;
+    xSemaphoreTake(tc->lock, portMAX_DELAY);
+    bool have = tc->host[0] != '\0';
+    xSemaphoreGive(tc->lock);
+    if (have) xEventGroupSetBits(tc->events, ML_EVT_DERP_RECONNECT);
 }
 
 /* ---------------------------------------------------------------------------
@@ -348,7 +380,8 @@ static void tc_note_preferred(struct ml_tailcat *tc) {
     if (xQueueSend(tc->tx_queue, &item, 0) != pdTRUE) free(ka);
 }
 
-void ml_tailcat_coord_tick(microlink_t *ml) {
+void ml_tailcat_relay_tick(ml_relay_t *r) {
+    microlink_t *ml = r->ml;
     struct ml_tailcat *tc = ml->tc;
     if (!tc) return;
     uint64_t now = ml_get_time_ms();
@@ -448,11 +481,9 @@ void ml_tailcat_coord_run(microlink_t *ml) {
             tc->last_restun_ms = now;
         }
 
-        ml_tailcat_coord_tick(ml);
-
         /* Without a tailnet, the app's "connected" means the Tailcat relay is up. */
-        if (tc->connected != up) {
-            up = tc->connected;
+        if (tc->conn.connected != up) {
+            up = tc->conn.connected;
             ml->state = up ? ML_STATE_CONNECTED : ML_STATE_CONNECTING;
             if (up) ml->connected_at_ms = now;
             if (ml->state_cb) ml->state_cb(ml, ml->state, ml->state_cb_data);

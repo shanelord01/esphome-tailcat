@@ -20,8 +20,9 @@
  * for an hour while the map itself is reachable is reported (MICROLINK_TC_REGION_UNREACHABLE)
  * and only moved on request (microlink_tailcat_repair). A pinned region is never moved.
  *
- * The map work runs in a short-lived task (fetch, netcheck, NVS write), never in the coord
- * task: a fetch can take seconds and the tailnet must not wait for it.
+ * The checks are scheduled by ml_tc_region_tick (Tailcat's relay writer task) and the map
+ * work runs in a short-lived task (fetch, netcheck, NVS write), so neither the tailnet nor
+ * Tailcat's relay waits for a fetch.
  */
 #include "ml_tailcat.h"
 #include "ml_tailcat_wire.h"
@@ -39,8 +40,8 @@
 static const char *TAG = "ml_tailcat";
 
 #define TC_MAP_URL            "https://tailcat.dev/derpmap.json"
-#define TC_MAP_MAX_BYTES      (32 * 1024)
-#define TC_MAP_TIMEOUT_MS     10000
+#define TC_MAP_MAX_BYTES      (64 * 1024)   /* PSRAM; the map was 1.4 KB in Dec 2026 */
+#define TC_MAP_TIMEOUT_MS     5000          /* per open/read: microlink_stop waits 15 s */
 #define TC_MAP_TASK_STACK     8192          /* TLS handshake; internal RAM (it writes NVS) */
 #define TC_MAP_RECHECK_MS     (6ULL * 3600 * 1000)
 #define TC_MAP_RETRY_MS       (60ULL * 1000)   /* no region yet and the fetch failed */
@@ -185,8 +186,10 @@ esp_err_t ml_tc_region_init(microlink_t *ml) {
  * Map fetch, pick and the map task
  * ------------------------------------------------------------------------- */
 
-/* Fetches the map into regions[]. Returns the number of regions, or -1. */
-static int tc_fetch_map(ml_derp_region_t *regions, int max) {
+/* Fetches the map into regions[]. Returns the number of regions, or -1. Region `want`
+ * (0: none), when the map has it, is always regions[0], however many regions the map has:
+ * a map cut at `max` must never look as if `want` had left it. */
+static int tc_fetch_map(ml_derp_region_t *regions, int max, uint16_t want) {
     esp_http_client_config_t cfg = {
         .url = TC_MAP_URL,
         .crt_bundle_attach = esp_crt_bundle_attach,
@@ -224,14 +227,26 @@ static int tc_fetch_map(ml_derp_region_t *regions, int max) {
 
     cJSON *root = cJSON_Parse(body);
     cJSON *regs = root ? cJSON_GetObjectItem(root, "Regions") : NULL;
-    if (cJSON_IsObject(regs)) {
+    if (cJSON_IsObject(regs) && max > 0) {
         count = 0;
         cJSON *obj;
+        if (want) {
+            cJSON_ArrayForEach(obj, regs) {
+                cJSON *id = cJSON_IsObject(obj) ? cJSON_GetObjectItem(obj, "RegionID") : NULL;
+                if (cJSON_IsNumber(id) && id->valuedouble == (double)want) {
+                    ml_derp_region_from_json(&regions[0], obj);
+                    if (regions[0].region_id == want) count = 1;
+                    break;
+                }
+            }
+        }
         cJSON_ArrayForEach(obj, regs) {
             if (count >= max) break;
             if (!cJSON_IsObject(obj)) continue;
             ml_derp_region_from_json(&regions[count], obj);
-            if (regions[count].region_id != 0) count++;
+            if (regions[count].region_id == 0) continue;
+            if (want && regions[count].region_id == want) continue;   /* already regions[0] */
+            count++;
         }
     }
     cJSON_Delete(root);
@@ -279,7 +294,8 @@ static void tc_apply_region(microlink_t *ml, const ml_derp_region_t *r, const ch
     bool host_changed = strcmp(tc->host, nd->hostname) != 0;
     uint16_t old = tc->region_id;
     bool moved = tc_set_region_locked(tc, r, nd);
-    tc->state = MICROLINK_TC_REGION_OK;
+    /* A plain refresh keeps UNREACHABLE: only reaching the relay (the tick) clears it. */
+    if (moved || tc->state != MICROLINK_TC_REGION_UNREACHABLE) tc->state = MICROLINK_TC_REGION_OK;
     xSemaphoreGive(tc->lock);
     if (!moved && !host_changed) return;
     tc_save_region(tc);
@@ -300,18 +316,23 @@ static void tc_map_task(void *arg) {
     struct ml_tailcat *tc = ml->tc;
     bool repair = __atomic_exchange_n(&tc->req_repair, false, __ATOMIC_SEQ_CST);
 
+    xSemaphoreTake(tc->lock, portMAX_DELAY);
+    uint16_t cur = tc->region_id;
+    xSemaphoreGive(tc->lock);
+    uint16_t want = tc->pinned_region ? tc->pinned_region : cur;
+
     ml_derp_region_t *regions = ml_psram_calloc(ML_MAX_DERP_REGIONS, sizeof(*regions));
-    int n = regions ? tc_fetch_map(regions, ML_MAX_DERP_REGIONS) : -1;
+    int n = regions ? tc_fetch_map(regions, ML_MAX_DERP_REGIONS, want) : -1;
+    if (xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST) goto done;   /* stopping */
     if (n <= 0) {
         ESP_LOGW(TAG, "Tailcat map not available (%s)", n == 0 ? "no regions" : "fetch failed");
         if (repair) __atomic_store_n(&tc->req_repair, true, __ATOMIC_SEQ_CST);   /* next check */
         goto done;
     }
 
-    xSemaphoreTake(tc->lock, portMAX_DELAY);
-    uint16_t cur = tc->region_id;
-    xSemaphoreGive(tc->lock);
+    /* A region still listed but with no relay node serving DERP counts as gone. */
     int ci = cur ? tc_find_region(regions, n, cur) : -1;
+    if (ci >= 0 && !tc_region_node(&regions[ci])) ci = -1;
 
     if (tc->pinned_region) {
         int pi = tc_find_region(regions, n, tc->pinned_region);
@@ -362,14 +383,20 @@ done:
 static void tc_spawn_map_task(microlink_t *ml) {
     struct ml_tailcat *tc = ml->tc;
     if (!tc || tc->own_relay) return;
-    if (xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST) return;
     bool idle = false;
     if (!__atomic_compare_exchange_n(&tc->map_running, &idle, true, false,
                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
         return;
     }
-    /* Counted before it exists, so microlink_stop waits for it (see ml_task_exiting). */
+    /* Counted before the shutdown check and before it exists, so a microlink_stop that has
+     * begun either sees it counted and waits, or this sees the shutdown bit and backs out.
+     * (A caller racing destroy itself is outside the API: stop the instance first.) */
     __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
+    if (xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST) {
+        ml_task_exiting(ml);
+        __atomic_store_n(&tc->map_running, false, __ATOMIC_SEQ_CST);
+        return;
+    }
     if (xTaskCreate(tc_map_task, "ml_tc_map", TC_MAP_TASK_STACK, ml, 3, NULL) != pdPASS) {
         ml_task_exiting(ml);
         __atomic_store_n(&tc->map_running, false, __ATOMIC_SEQ_CST);
@@ -378,13 +405,30 @@ static void tc_spawn_map_task(microlink_t *ml) {
 }
 
 /* ---------------------------------------------------------------------------
- * Coord task: schedule the checks
+ * Relay writer task: schedule the checks
  * ------------------------------------------------------------------------- */
 
 void ml_tc_region_tick(microlink_t *ml, uint64_t now, bool up) {
     struct ml_tailcat *tc = ml->tc;
     if (tc->own_relay) return;
-    if (tc->last_up_ms == 0 || up) tc->last_up_ms = now;
+    /* The hour without the relay counts from the last time it was up, or from when this
+     * region was set (a new region gets a full hour), never while there is no region. */
+    uint32_t gen = __atomic_load_n(&tc->address_gen, __ATOMIC_SEQ_CST);
+    xSemaphoreTake(tc->lock, portMAX_DELAY);
+    bool have_region = tc->region_id != 0;
+    xSemaphoreGive(tc->lock);
+    if (gen != tc->region_gen) {   /* a new region: its own hour, no old verdict */
+        tc->region_gen = gen;
+        tc->last_up_ms = now;
+        __atomic_store_n(&tc->unreachable_due, false, __ATOMIC_SEQ_CST);
+    }
+    if (tc->last_up_ms == 0 || up || !have_region) tc->last_up_ms = now;
+    /* A re-pair asked for while a check ran, or whose check failed: retry each minute. */
+    if (__atomic_load_n(&tc->req_repair, __ATOMIC_SEQ_CST) && now >= tc->next_repair_try_ms &&
+        !__atomic_load_n(&tc->map_running, __ATOMIC_SEQ_CST)) {
+        tc->next_repair_try_ms = now + TC_MAP_RETRY_MS;
+        tc_spawn_map_task(ml);
+    }
     if (up) {
         __atomic_store_n(&tc->unreachable_due, false, __ATOMIC_SEQ_CST);
         xSemaphoreTake(tc->lock, portMAX_DELAY);
@@ -397,11 +441,8 @@ void ml_tc_region_tick(microlink_t *ml, uint64_t now, bool up) {
         tc->next_map_check_ms = now;
     }
     if (now >= tc->next_map_check_ms) {
-        xSemaphoreTake(tc->lock, portMAX_DELAY);
-        bool have = tc->region_id != 0;
-        xSemaphoreGive(tc->lock);
         tc_spawn_map_task(ml);
-        tc->next_map_check_ms = now + (have ? TC_MAP_RECHECK_MS : TC_MAP_RETRY_MS);
+        tc->next_map_check_ms = now + (have_region ? TC_MAP_RECHECK_MS : TC_MAP_RETRY_MS);
         /* Unreachable is re-checked hourly while it lasts. */
         if (__atomic_load_n(&tc->unreachable_due, __ATOMIC_SEQ_CST) && tc->next_map_check_ms > now + TC_UNREACHABLE_MS) {
             tc->next_map_check_ms = now + TC_UNREACHABLE_MS;

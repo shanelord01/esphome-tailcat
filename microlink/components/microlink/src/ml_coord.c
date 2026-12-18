@@ -4091,7 +4091,6 @@ void ml_coord_task(void *arg) {
     }
 
     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
-        ml_tailcat_coord_tick(ml);   /* esphome-tailcat: Tailcat beside the tailnet (no-op if off) */
 
         /* Check for commands (non-blocking) */
         if (xQueueReceive(ml->coord_cmd_queue, &cmd, 0) == pdTRUE) {

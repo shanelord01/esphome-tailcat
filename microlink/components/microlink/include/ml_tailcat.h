@@ -12,9 +12,10 @@
 #define ML_TC_ADDRESS_MAX 512
 
 /* Tailcat clients have no IPv4 address. microlink keys peers by an IPv4 "vpn_ip", so each
- * client gets an internal ID from 198.18.0.0/15 (benchmarking range, never routed), which
- * can never equal a tailnet address (100.64.0.0/10). The ID is never on the wire and never
- * an allowed IP: a Tailcat peer is IPv6 only (wireguardif_peer.ipv6_only). */
+ * client gets an internal ID from 198.18.0.0/15 (benchmarking range, never routed). A
+ * tailnet with custom prefixes (Headscale) could use the same numbers, so every lookup by
+ * vpn_ip filters on the peer kind. The ID is never on the wire and never an allowed IP: a
+ * Tailcat peer is IPv6 only (wireguardif_peer.ipv6_only). */
 #define ML_TC_ID_BASE 0xC6120000u   /* 198.18.0.0 */
 #define ML_TC_ID_MASK 0xFFFE0000u   /* /15 */
 
@@ -57,24 +58,30 @@ struct ml_tailcat {
     /* Map task (short-lived, at most one): fetch the map, check or pick the region. */
     volatile bool map_running;
     volatile bool req_repair;           /* set by microlink_tailcat_repair */
-    volatile bool unreachable_due;      /* not connected for an hour (set by the coord task) */
+    volatile bool unreachable_due;      /* not connected for an hour (set by the tick) */
 
     /* wg_mgr task only */
     uint32_t next_id;
     bool identity_ok;                   /* the WireGuard device took the Tailcat key */
 
-    /* coord task only */
+    SemaphoreHandle_t keys_lock;        /* ml->peers[] key, kind and active (ml_relay_for_key) */
+
+    /* relay writer task only (ml_tailcat_relay_tick) */
     bool connected;                     /* relay up, as last reported */
     uint32_t printed_gen;               /* address_gen last printed (0 = never) */
     uint64_t last_up_ms;                /* last time the relay was seen connected (or start) */
     uint64_t next_map_check_ms;
+    uint64_t next_repair_try_ms;        /* a re-pair waiting on a running or failed map check */
+    uint32_t region_gen;                /* address_gen the unreachable clock last restarted at */
     uint64_t last_note_preferred_ms;
     uint64_t last_restun_ms;            /* Tailcat alone only */
 };
 
+void ml_tailcat_relay_tick(ml_relay_t *r);   /* Tailcat relay writer, each loop */
+
 /* ml_tailcat_region.c */
 esp_err_t ml_tc_region_init(microlink_t *ml);                  /* from ml_tailcat_init */
-void ml_tc_region_tick(microlink_t *ml, uint64_t now, bool up); /* coord task */
+void ml_tc_region_tick(microlink_t *ml, uint64_t now, bool up); /* from ml_tailcat_relay_tick */
 
 /* Hooks for ml_wg_mgr.c (wg_mgr task unless noted). */
 bool ml_tailcat_client_allowed(const microlink_t *ml, const uint8_t key[32]);

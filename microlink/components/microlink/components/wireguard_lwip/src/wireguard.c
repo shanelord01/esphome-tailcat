@@ -664,6 +664,11 @@ struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_dev
 			wireguard_mix_hash(hash, msg->enc_static, sizeof(msg->enc_static));
 
 			peer = peer_lookup_by_pubkey(device, s);
+			// esphome-tailcat: only a peer bound to the identity the initiation was made for.
+			// The DH below would fail for any other, but this says so and skips the work.
+			if (peer && peer->identity != identity) {
+				peer = NULL;
+			}
 			if (peer) {
 				handshake = &peer->handshake;
 
