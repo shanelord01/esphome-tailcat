@@ -80,8 +80,9 @@ def _host_name(value):
 
 TAILCAT_SCHEMA = cv.Schema(
     {
-        # Client node keys allowed to connect. Required: an empty list would let no one in.
-        cv.Required(CONF_ALLOW): cv.All(cv.ensure_list(_tailcat_key), cv.Length(min=1, max=16)),
+        # esphome-tailcat: client node keys allowed to connect. Leave it out when another component adds them at
+        # run time (phone pairing); with neither, no one can connect. At most 16 in all.
+        cv.Optional(CONF_ALLOW, default=[]): cv.All(cv.ensure_list(_tailcat_key), cv.Length(max=16)),
         # The relay. Leave all of these out to use the nearest region of
         # https://tailcat.dev/derpmap.json, picked once when the identity is made and kept.
         # region_id pins a region of that map instead. derp_host names a relay of your own

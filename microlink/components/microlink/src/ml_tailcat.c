@@ -29,6 +29,7 @@
 #include "ml_tailcat_wire.h"
 #include "ml_x25519.h"
 #include "wireguard.h"
+#include "wireguardif.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -106,7 +107,7 @@ esp_err_t ml_tailcat_init(microlink_t *ml) {
         return ESP_ERR_NOT_SUPPORTED;
     }
 
-    if (c->tailcat_allow_count > 0 && !c->tailcat_allow) {
+    if ((c->tailcat_allow_count > 0 && !c->tailcat_allow) || c->tailcat_allow_count > ML_TC_ALLOW_MAX) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -115,14 +116,16 @@ esp_err_t ml_tailcat_init(microlink_t *ml) {
     ml->tc = tc;   /* from here on ml_tailcat_deinit cleans up */
     tc->conn.sockfd = -1;
 
-    /* Own copy of the allow list: the caller's array need not outlive the call. */
+    /* Own copy of the allow list, with room for the most it can hold, so a change at run time
+     * (microlink_tailcat_set_allow) never reallocates. The caller's array need not outlive
+     * the call. */
+    tc->allow = ml_psram_calloc(ML_TC_ALLOW_MAX, 32);
+    if (!tc->allow) goto fail_mem;
     if (c->tailcat_allow_count > 0) {
-        tc->allow = ml_psram_malloc((size_t)c->tailcat_allow_count * 32);
-        if (!tc->allow) goto fail_mem;
         memcpy(tc->allow, c->tailcat_allow, (size_t)c->tailcat_allow_count * 32);
         tc->allow_count = c->tailcat_allow_count;
     } else {
-        ESP_LOGW(TAG, "Tailcat allow list is empty: no client can connect");
+        ESP_LOGW(TAG, "Tailcat allow list is empty: no client can connect until one is added");
     }
     ml->config.tailcat_allow = NULL;   /* only tc->allow is used from here on */
 
@@ -295,13 +298,85 @@ void ml_tailcat_rebind(microlink_t *ml) {
  * Helpers for the wg_mgr task
  * ------------------------------------------------------------------------- */
 
-bool ml_tailcat_client_allowed(const microlink_t *ml, const uint8_t key[32]) {
+/* keys_lock held */
+static bool tc_allowed_locked(const struct ml_tailcat *tc, const uint8_t key[32]) {
     bool ok = false;
-    if (!ml->tc) return false;
-    for (unsigned i = 0; i < ml->tc->allow_count; i++) {
-        ok |= ml_tc_key_equal(ml->tc->allow[i], key);   /* no early exit */
+    for (unsigned i = 0; i < tc->allow_count; i++) {
+        ok |= ml_tc_key_equal(tc->allow[i], key);   /* no early exit */
     }
     return ok;
+}
+
+bool ml_tailcat_client_allowed(const microlink_t *ml, const uint8_t key[32]) {
+    struct ml_tailcat *tc = ml->tc;
+    if (!tc) return false;
+    xSemaphoreTake(tc->keys_lock, portMAX_DELAY);
+    bool ok = tc_allowed_locked(tc, key);
+    xSemaphoreGive(tc->keys_lock);
+    return ok;
+}
+
+esp_err_t microlink_tailcat_set_allow(microlink_t *ml, const uint8_t (*keys)[32], uint8_t count) {
+    struct ml_tailcat *tc = ml ? ml->tc : NULL;
+    if (!tc) return ESP_ERR_INVALID_STATE;
+    if (count > ML_TC_ALLOW_MAX || (count > 0 && !keys)) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(tc->keys_lock, portMAX_DELAY);
+    memset(tc->allow, 0, (size_t)ML_TC_ALLOW_MAX * 32);
+    if (count > 0) memcpy(tc->allow, keys, (size_t)count * 32);
+    tc->allow_count = count;
+    tc->allow_gen++;
+    xSemaphoreGive(tc->keys_lock);
+    ESP_LOGI(TAG, "Tailcat allow list: %u client(s)", (unsigned)count);
+    return ESP_OK;
+}
+
+bool microlink_tailcat_client_for_addr(microlink_t *ml, const uint8_t addr[16], uint8_t key_out[32]) {
+    struct ml_tailcat *tc = ml ? ml->tc : NULL;
+    if (!tc || !addr) return false;
+    bool found = false;
+    uint8_t a6[16];
+    xSemaphoreTake(tc->keys_lock, portMAX_DELAY);
+    for (int i = 0; i < ML_MAX_PEERS && !found; i++) {
+        const ml_peer_t *p = &ml->peers[i];
+        if (!p->active || p->kind != ML_PEER_KIND_TAILCAT || p->wg_peer_index < 0) continue;
+        ml_tc_addr_for_key(p->public_key, a6);
+        if (memcmp(a6, addr, 16) != 0 || !tc_allowed_locked(tc, p->public_key)) continue;
+        if (key_out) memcpy(key_out, p->public_key, 32);
+        found = true;
+    }
+    xSemaphoreGive(tc->keys_lock);
+    return found;
+}
+
+bool microlink_tailcat_server_key(const microlink_t *ml, uint8_t out[32]) {
+    if (!ml || !ml->tc || !out) return false;
+    memcpy(out, ml->tc->wg_public, 32);   /* set in init, read-only afterwards */
+    return true;
+}
+
+void ml_tailcat_wg_tick(microlink_t *ml) {
+    struct ml_tailcat *tc = ml->tc;
+    if (!tc) return;
+    uint32_t gen = tc->allow_gen;
+    if (gen == tc->allow_gen_seen) return;
+    tc->allow_gen_seen = gen;
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        ml_peer_t *p = &ml->peers[i];
+        if (!p->active || p->kind != ML_PEER_KIND_TAILCAT) continue;
+        if (ml_tailcat_client_allowed(ml, p->public_key)) continue;
+        /* As remove_peer in ml_wg_mgr.c: out of WireGuard (its sessions end), then inactive.
+         * A Tailcat client is never in the NVS peer cache. Its ID stays with the slot, so the
+         * client gets the same one if it is allowed again. */
+        if (ml->wg_netif && p->wg_peer_index >= 0) {
+            wireguardif_remove_peer((struct netif *)ml->wg_netif, (u8_t)p->wg_peer_index);
+        }
+        ml_tailcat_keys_lock(ml);
+        p->active = false;
+        p->wg_peer_index = -1;
+        ml_tailcat_keys_unlock(ml);
+        ESP_LOGI(TAG, "Tailcat: client %s removed (no longer allowed)", p->hostname);
+    }
+    while (ml->peer_count > 0 && !ml->peers[ml->peer_count - 1].active) ml->peer_count--;
 }
 
 uint32_t ml_tailcat_alloc_id(microlink_t *ml) {
@@ -315,7 +390,8 @@ bool ml_tailcat_is_id(uint32_t vpn_ip) {
 }
 
 int ml_tailcat_reserved_slots(const microlink_t *ml) {
-    /* One slot per allowed client, but the tailnet keeps at least one. */
+    /* One slot per allowed client, but the tailnet keeps at least one. The count can change at
+     * run time; a plain byte read is enough for this estimate. */
     if (!ml->tc || !ml_tailnet_enabled(ml)) return 0;
     int n = ml->tc->allow_count;
     return n < ML_MAX_PEERS ? n : ML_MAX_PEERS - 1;

@@ -9,7 +9,7 @@ or the IPv6 parts of `wireguard_lwip`.
 | File | What it does |
 | --- | --- |
 | `components/tailscale/__init__.py` | The `tailcat:` YAML block, its validation, and `CONFIG_LWIP_HOOK_IP6_ROUTE_CUSTOM`. |
-| `components/tailscale/tailscale.cpp` | Passes the relay and allow list to microlink, publishes the Tailcat entities, and runs the re-pair and reset-identity buttons. |
+| `components/tailscale/tailscale.cpp` | Passes the relay and allow list to microlink, publishes the Tailcat entities, runs the re-pair and reset-identity buttons, and offers the run-time allow list and client lookups to other components. |
 | `src/ml_tailcat.c` | Tailcat's keys in NVS, its relay connection, the allow-list check, client ID allocation, the relay choice per destination key, the IPv6 route hook, the housekeeping tick, and the coord loop when there is no tailnet (STUN). |
 | `src/ml_tailcat_region.c` | The relay region: the map fetch, the pick, the stored region, the checks every 6 hours, re-pair and reset identity. |
 | `src/ml_tailcat_wire.c`, `include/ml_tailcat_wire.h` | Pure C, no ESP-IDF: the CBOR address encoder, base64url, the meow parser and the tunnel address for a key. |
@@ -113,9 +113,28 @@ Tailcat's tunnel is IPv6 only, MTU 1280. Addresses are `fd7a:115c:a1e0::/48` fol
   (`derp_tls_verify` applies to the tailnet's relays only). The relay sees who talks to whom and
   how much, never the content.
 
+## Clients added at run time
+
+A component that pairs clients itself (for example from a web page) uses these calls on
+`TailscaleComponent`:
+
+| Call | Where | What it does |
+| --- | --- | --- |
+| `set_tailcat_extra_allow(keys)` | main loop | Replaces the clients added at run time. The YAML `allow` keys always stay, and the two lists together hold at most 16 keys; extra ones are left out with a warning. A client that is no longer allowed has its peer removed, which closes its tunnel. |
+| `tailcat_client_for_addr(addr, key)` | any task | The node key of the connected, allowed client whose tunnel address is `addr` (a source address in `fd7a:115c:a1e0::/48`). A reply to a forged source goes into the tunnel, so a LAN host can't pose as a client over TCP. |
+| `tailcat_address(out)` | any task | The device's address once known. It holds the pre-shared key: never log it. |
+| `tailcat_server_key(out)` | any task | The device's Tailcat node public key, for a fingerprint. |
+
+Keys added at run time are not checked against `max_peers`: a newly allowed client needs a free
+peer slot, and tailnet peers already holding slots are not evicted for it.
+
+In microlink these are `microlink_tailcat_set_allow`, `microlink_tailcat_client_for_addr` and
+`microlink_tailcat_server_key`. The allow list has a fixed capacity (`ML_TC_ALLOW_MAX`, 16) under
+the Tailcat key lock, and the WireGuard manager task removes peers that left it
+(`ml_tailcat_wg_tick`).
+
 ## Known gaps
 
-- The allow list is fixed at build time.
 - The direct path has been tested between two networks on one site, not across carrier-grade NAT.
 - The map fetch uses `esp_http_client`, so the first region pick needs Wi-Fi or Ethernet, not the
   cellular modem path.

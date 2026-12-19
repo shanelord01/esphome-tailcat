@@ -106,7 +106,7 @@ Tailcat server, alone or beside the tailnet when `auth_key` is set. It needs `ps
 
 | Option | Required | Default | What it does |
 | --- | --- | --- | --- |
-| `allow` | yes | | 1 to 16 client public keys, as `nodekey:<64 hex>` or bare hex. Only these clients get an answer. No key twice, and no more than `max_peers` minus one (one slot stays for the tailnet). |
+| `allow` | no | none | Up to 16 client public keys, as `nodekey:<64 hex>` or bare hex. Only allowed clients get an answer. No key twice, and no more than `max_peers` minus one (one slot stays for the tailnet). Leave it out when a component adds clients at run time (see below); with neither, no one can connect. |
 | `region_id` | no | | Pins a region of `https://tailcat.dev/derpmap.json`. Without it the device picks the nearest region once, when its keys are made, and keeps it. |
 | `derp_host` | no | | A relay of your own instead of the map: its host name (up to 63 characters), written into the address. It needs a publicly trusted TLS certificate. Not with `region_id`. |
 | `derp_ipv4` | no | | With `derp_host`: the relay's IPv4 address, written into the address for clients. |
@@ -156,8 +156,8 @@ tasks): not measured separately yet.
 
 ## Limits
 
-- The allow list is fixed in the YAML. There is no pairing flow and no way to add a client at
-  run time.
+- There is no pairing flow of its own. Another component can add and remove clients at run time
+  with `set_tailcat_extra_allow()` (see `docs/tailcat.md`), and must build the pairing around it.
 - Moving to another region changes the address, and clients need the new one.
 - The first region pick fetches the map over Wi-Fi or Ethernet, not over a cellular modem.
 - Clients can reach the device only. IPv4 from the tunnel is dropped and IPv6 forwarding is off,

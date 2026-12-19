@@ -1,4 +1,6 @@
 #include "tailscale.h"
+#include <mutex>    // esphome-tailcat
+#include <cstring>  // esphome-tailcat
 #include "telemetry.h"
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
@@ -27,6 +29,14 @@ namespace tailscale {
 static const char *const TAG = "tailscale";
 static std::atomic<bool> s_vpn_stopping{false};
 static std::atomic<microlink_t *> s_active_ml{nullptr};
+// esphome-tailcat: other tasks (the web server's) read the instance through the tailcat_* queries.
+// Clearing s_active_ml takes this lock, so such a call finishes before the instance is handed to
+// the stop task and freed.
+static std::mutex s_ml_mu;
+static void publish_ml(microlink_t *ml) {
+  std::lock_guard<std::mutex> lock(s_ml_mu);
+  s_active_ml.store(ml);
+}
 static std::atomic<bool> s_stop_in_progress{false};
 static uint32_t s_stop_start_ms{0};
 static constexpr uint32_t STOP_TIMEOUT_MS = 30000;
@@ -187,7 +197,7 @@ bool TailscaleComponent::spawn_stop_task_() {
 void TailscaleComponent::detach_and_stop_instance_() {
   if (this->ml_ == nullptr)
     return;
-  s_active_ml.store(nullptr);
+  publish_ml(nullptr);
   microlink_set_state_callback(this->ml_, nullptr, nullptr);
   microlink_set_peer_callback(this->ml_, nullptr, nullptr);
   this->pending_stop_ml_ = this->ml_;
@@ -277,8 +287,9 @@ void TailscaleComponent::start_microlink_() {
     // esphome-tailcat: with an auth key the tailnet runs too; without one Tailcat runs alone.
     if (effective_key.empty()) config.auth_key = nullptr;
     config.tailcat = true;
-    config.tailcat_allow = reinterpret_cast<const uint8_t (*)[32]>(this->tailcat_allow_.data());
-    config.tailcat_allow_count = static_cast<uint8_t>(this->tailcat_allow_.size() / 32);
+    this->tailcat_allow_all_ = this->tailcat_merged_allow_();
+    config.tailcat_allow = reinterpret_cast<const uint8_t (*)[32]>(this->tailcat_allow_all_.data());
+    config.tailcat_allow_count = static_cast<uint8_t>(this->tailcat_allow_all_.size() / 32);
     config.tailcat_region_id = this->tailcat_region_;
     config.tailcat_derp_host = this->tailcat_host_.empty() ? nullptr : this->tailcat_host_.c_str();
     config.tailcat_derp_ipv4 = this->tailcat_ipv4_.empty() ? nullptr : this->tailcat_ipv4_.c_str();
@@ -310,7 +321,7 @@ void TailscaleComponent::start_microlink_() {
     return;
   }
 
-  s_active_ml.store(this->ml_);
+  publish_ml(this->ml_);
   microlink_set_state_callback(this->ml_, TailscaleComponent::state_callback, this);
   microlink_set_peer_callback(this->ml_, TailscaleComponent::peer_callback, this);
 
@@ -325,7 +336,7 @@ void TailscaleComponent::start_microlink_() {
     // could release it. The tasks created so far are idle and leave on the
     // stop request within milliseconds; microlink_destroy() stops them,
     // waits, and frees the instance.
-    s_active_ml.store(nullptr);
+    publish_ml(nullptr);
     microlink_set_state_callback(this->ml_, nullptr, nullptr);
     microlink_set_peer_callback(this->ml_, nullptr, nullptr);
     microlink_t *failed_ml = this->ml_;
@@ -579,13 +590,13 @@ void TailscaleComponent::dump_config() {
   if (this->tailcat_) {
     // The address itself is printed on the serial console only (it holds the pre-shared key).
     if (!this->tailcat_host_.empty()) {
-      ESP_LOGCONFIG(TAG, "  Tailcat server: own relay %s:%u, %u allowed client(s)", this->tailcat_host_.c_str(),
+      ESP_LOGCONFIG(TAG, "  Tailcat server: own relay %s:%u, %u client key(s) in YAML", this->tailcat_host_.c_str(),
                     (unsigned) this->tailcat_port_, (unsigned) (this->tailcat_allow_.size() / 32));
     } else if (this->tailcat_region_ != 0) {
-      ESP_LOGCONFIG(TAG, "  Tailcat server: tailcat.dev region %u (pinned), %u allowed client(s)",
+      ESP_LOGCONFIG(TAG, "  Tailcat server: tailcat.dev region %u (pinned), %u client key(s) in YAML",
                     (unsigned) this->tailcat_region_, (unsigned) (this->tailcat_allow_.size() / 32));
     } else {
-      ESP_LOGCONFIG(TAG, "  Tailcat server: nearest tailcat.dev region, kept, %u allowed client(s)",
+      ESP_LOGCONFIG(TAG, "  Tailcat server: nearest tailcat.dev region, kept, %u client key(s) in YAML",
                     (unsigned) (this->tailcat_allow_.size() / 32));
     }
   }
@@ -596,7 +607,7 @@ void TailscaleComponent::dump_config() {
 void TailscaleComponent::on_shutdown() {
   if (this->ml_ != nullptr) {
     ESP_LOGI(TAG, "Shutting down Tailscale (skipping cleanup — device is rebooting)");
-    s_active_ml.store(nullptr);
+    publish_ml(nullptr);
     s_vpn_stopping.store(true);
     // Don't call microlink_stop/destroy — it blocks long enough to trigger
     // the idle task WDT, causing a spurious "CRASH DETECTED" on next boot.
@@ -1122,6 +1133,55 @@ void TailscaleComponent::request_tailcat_repair() {
   } else {
     ESP_LOGI(TAG, "Tailcat re-pair: picking another relay region");
   }
+}
+
+// esphome-tailcat: the YAML keys, then the run-time ones not already among them, at most 16.
+std::vector<uint8_t> TailscaleComponent::tailcat_merged_allow_() const {
+  std::vector<uint8_t> all = this->tailcat_allow_;
+  for (size_t i = 0; i + 32 <= this->tailcat_extra_allow_.size(); i += 32) {
+    bool dup = false;
+    for (size_t j = 0; j + 32 <= all.size() && !dup; j += 32)
+      dup = memcmp(&all[j], &this->tailcat_extra_allow_[i], 32) == 0;
+    if (!dup && all.size() < 16 * 32)
+      all.insert(all.end(), this->tailcat_extra_allow_.begin() + i, this->tailcat_extra_allow_.begin() + i + 32);
+    else if (!dup)
+      ESP_LOGW(TAG, "Tailcat: allow list full (16 keys); a client added at run time was left out");
+  }
+  return all;
+}
+
+void TailscaleComponent::set_tailcat_extra_allow(const std::vector<std::array<uint8_t, 32>> &keys) {
+  this->tailcat_extra_allow_.clear();
+  for (auto &k : keys) this->tailcat_extra_allow_.insert(this->tailcat_extra_allow_.end(), k.begin(), k.end());
+  if (!this->tailcat_ || this->ml_ == nullptr) return;  // used at the next start
+  this->tailcat_allow_all_ = this->tailcat_merged_allow_();
+  esp_err_t err = microlink_tailcat_set_allow(this->ml_, reinterpret_cast<const uint8_t (*)[32]>(this->tailcat_allow_all_.data()),
+                                              static_cast<uint8_t>(this->tailcat_allow_all_.size() / 32));
+  if (err != ESP_OK) ESP_LOGW(TAG, "Tailcat allow list not changed (%s)", esp_err_to_name(err));
+}
+
+bool TailscaleComponent::tailcat_client_for_addr(const uint8_t addr[16], uint8_t key_out[32]) {
+  std::lock_guard<std::mutex> lock(s_ml_mu);
+  microlink_t *ml = s_active_ml.load();
+  return ml != nullptr && this->tailcat_ && microlink_tailcat_client_for_addr(ml, addr, key_out);
+}
+
+bool TailscaleComponent::tailcat_address(std::string &out) {
+  std::lock_guard<std::mutex> lock(s_ml_mu);
+  microlink_t *ml = s_active_ml.load();
+  if (ml == nullptr || !this->tailcat_) return false;
+  char buf[512];
+  size_t n = microlink_tailcat_address(ml, buf, sizeof(buf));
+  if (n == 0) return false;
+  out.assign(buf, n);
+  memset(buf, 0, sizeof(buf));
+  return true;
+}
+
+bool TailscaleComponent::tailcat_server_key(uint8_t out[32]) {
+  std::lock_guard<std::mutex> lock(s_ml_mu);
+  microlink_t *ml = s_active_ml.load();
+  return ml != nullptr && this->tailcat_ && microlink_tailcat_server_key(ml, out);
 }
 
 void TailscaleComponent::request_tailcat_forget_identity() {

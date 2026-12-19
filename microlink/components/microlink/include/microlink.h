@@ -283,6 +283,21 @@ bool microlink_tailcat_status(const microlink_t *ml, microlink_tailcat_status_t 
  * does this by itself only when its region is gone from the map. */
 esp_err_t microlink_tailcat_repair(microlink_t *ml);
 
+/* esphome-tailcat: replace the allowed client node keys (at most 16; count 0 lets no one in).
+ * Clients no longer listed are removed within one wg_mgr loop, which closes their tunnel.
+ * ESP_ERR_INVALID_STATE with Tailcat off. Any task. */
+esp_err_t microlink_tailcat_set_allow(microlink_t *ml, const uint8_t (*keys)[32], uint8_t count);
+
+/* esphome-tailcat: if addr (16 bytes, network order) is the tunnel address of a Tailcat client
+ * that is connected now (a WireGuard peer of this unit) and on the allow list, copies its node
+ * key to key_out and returns true. WireGuard only accepts that source address from that key,
+ * and replies to it go back through the tunnel, so the answer names who sent a request that
+ * arrived from addr. Any task. */
+bool microlink_tailcat_client_for_addr(microlink_t *ml, const uint8_t addr[16], uint8_t key_out[32]);
+
+/* esphome-tailcat: the unit's Tailcat node public key (32 bytes). False with Tailcat off. */
+bool microlink_tailcat_server_key(const microlink_t *ml, uint8_t out[32]);
+
 /* esphome-tailcat: erase Tailcat's keys and region from NVS, so the next start makes a new
  * identity and address (every client must pair again). Call it with no microlink instance
  * running. The tailnet's keys are not touched. */

@@ -10,6 +10,7 @@
 
 #define ML_TC_HOST_MAX    64
 #define ML_TC_ADDRESS_MAX 512
+#define ML_TC_ALLOW_MAX   16   /* as the YAML schema's limit */
 
 /* Tailcat clients have no IPv4 address. microlink keys peers by an IPv4 "vpn_ip", so each
  * client gets an internal ID from 198.18.0.0/15 (benchmarking range, never routed). A
@@ -29,8 +30,14 @@ struct ml_tailcat {
     uint8_t disco_public[32];
     uint8_t psk[32];
     uint8_t ip6[16];                    /* our tunnel address, tcAddrForKey(wg_public) */
-    uint8_t (*allow)[32];               /* own copy of config.tailcat_allow */
+    /* Allowed client node keys: config.tailcat_allow at start, replaced at run time by
+     * microlink_tailcat_set_allow. Room for ML_TC_ALLOW_MAX keys. Read and written under
+     * keys_lock; allow_gen is bumped on each change so the wg_mgr task drops clients that
+     * are no longer listed (ml_tailcat_wg_tick). */
+    uint8_t (*allow)[32];
     uint8_t allow_count;
+    volatile uint32_t allow_gen;
+    uint32_t allow_gen_seen;            /* wg_mgr task only */
     bool own_relay;                     /* config names the relay: no map, embedded address */
     uint16_t pinned_region;             /* config pins a map region (0 = pick once and keep) */
 
@@ -90,3 +97,5 @@ uint32_t ml_tailcat_alloc_id(microlink_t *ml);
 bool ml_tailcat_is_id(uint32_t vpn_ip);
 /* Free peer slots for Tailcat clients that tailnet peers may not take. */
 int ml_tailcat_reserved_slots(const microlink_t *ml);
+/* Each wg_mgr loop: after the allow list changed, remove clients no longer on it. */
+void ml_tailcat_wg_tick(microlink_t *ml);

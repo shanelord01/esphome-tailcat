@@ -2672,6 +2672,7 @@ void ml_wg_mgr_task(void *arg) {
 
         /* Process peer updates from coord task */
         process_peer_updates(ml);
+        ml_tailcat_wg_tick(ml);   /* esphome-tailcat: allow list changes */
 
         /* Track DERP connection state for DISCO.
          * Note: We DON'T re-initiate WG handshakes on DERP connect because

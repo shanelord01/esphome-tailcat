@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>  // esphome-tailcat
 #include <atomic>
+#include <string>  // esphome-tailcat
 #include <vector>
 #include "esphome/core/component.h"
 #include "esphome/core/log.h"
@@ -62,6 +64,16 @@ class TailscaleComponent : public Component {
   // esphome-tailcat: move to another relay region (new address); new keys and address.
   void request_tailcat_repair();
   void request_tailcat_forget_identity();
+  // esphome-tailcat, for a component that adds clients at run time (phone pairing). Main loop
+  // only: replaces the keys added at run time; the YAML keys always stay allowed.
+  void set_tailcat_extra_allow(const std::vector<std::array<uint8_t, 32>> &keys);
+  bool tailcat_enabled() const { return this->tailcat_; }
+  // Any task. The node key of the connected, allowed Tailcat client whose tunnel address is addr.
+  bool tailcat_client_for_addr(const uint8_t addr[16], uint8_t key_out[32]);
+  // Any task. The unit's Tailcat address (a secret: never log it), once known.
+  bool tailcat_address(std::string &out);
+  // Any task. The unit's Tailcat node public key.
+  bool tailcat_server_key(uint8_t out[32]);
   void add_tailcat_allow_key(const std::vector<uint8_t> &key) {
     if (key.size() == 32) this->tailcat_allow_.insert(this->tailcat_allow_.end(), key.begin(), key.end());
   }
@@ -197,7 +209,10 @@ class TailscaleComponent : public Component {
   std::string tailcat_ipv4_;
   uint16_t tailcat_port_{443};
   uint16_t tailcat_region_{0};
-  std::vector<uint8_t> tailcat_allow_;  // allowed client node keys, 32 bytes each
+  std::vector<uint8_t> tailcat_allow_;  // allowed client node keys from the YAML, 32 bytes each
+  std::vector<uint8_t> tailcat_extra_allow_;  // esphome-tailcat: added at run time (set_tailcat_extra_allow)
+  std::vector<uint8_t> tailcat_allow_all_;    // esphome-tailcat: both, as last given to microlink
+  std::vector<uint8_t> tailcat_merged_allow_() const;  // esphome-tailcat
   bool tailcat_forget_pending_{false};  // erase Tailcat's keys before the next start
 
   // Runtime
