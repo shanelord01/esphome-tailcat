@@ -58,6 +58,9 @@ cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare \
 
 Each prints `all passed`.
 
+If you change an upstream file, `python3 tools/check_hooks.py` checks that every Tailcat hook is
+still there (see `docs/upstream.md`).
+
 ## Test on a device
 
 1. Build and flash `examples/tailcat.yaml` with your client key in `secrets.yaml`.

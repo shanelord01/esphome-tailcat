@@ -45,7 +45,11 @@ The hooks in upstream files, by file:
 | `src/ml_wg_mgr.c` | Peer kinds, the meow handler, Tailcat identity and keys per peer, slot reservation, IPv6 on the netif. |
 | `components/wireguard_lwip/*` | A second local identity, and IPv6 through WireGuard. |
 
-Every hook carries an `esphome-tailcat:` comment.
+Every hook carries an `esphome-tailcat` comment, except in `CMakeLists.txt`, which is checked by its
+text. `tools/hooks.txt` lists how many each file has, and `python3 tools/check_hooks.py` fails when
+one is gone. The Tailcat checks workflow runs it, with the host tests, on every push and pull request
+to main. Change the count when you add or remove a hook. The check only counts comments: a hook
+whose code was lost in a merge but whose comment stayed still passes, so build and test as well.
 
 ## Taking a new upstream release
 
@@ -55,6 +59,6 @@ git fetch upstream --tags
 git rebase --onto <new tag> <old tag> main
 ```
 
-Then run the host tests and build both examples (see `CONTRIBUTING.md`). A conflict in an upstream
+Then run `python3 tools/check_hooks.py` and the host tests, and build both examples (see `CONTRIBUTING.md`). A conflict in an upstream
 file usually means upstream changed the code next to a hook: keep upstream's change and put the
 hook back. `README.md`, `SECURITY.md` and `.gitignore` are this project's own, so keep ours there.
