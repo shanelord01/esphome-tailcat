@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -40,3 +40,67 @@ jobs:
              $W/wireguard.c $W/crypto.c $W/crypto/refc/{blake2s,chacha20,chacha20poly1305,poly1305-donna,x25519}.c \
              -o /tmp/wg_identity_test
           /tmp/wg_identity_test
+
+      - name: Host test, tailnet packet filter
+        working-directory: microlink/components/microlink
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude \
+             test/ml_filter_test.c src/ml_filter.c -o /tmp/ml_filter_test
+          /tmp/ml_filter_test
+
+  compile:
+    # Builds this repository's own code: examples/tailcat.yaml with the component taken from the
+    # checkout, beside a tailnet so both modes are compiled. example.yaml pulls the upstream
+    # package and does not cover it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+
+      - name: Install ESPHome
+        run: pip install esphome==2026.12.1
+
+      - name: Cache ESPHome build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.platformio
+            ~/.esphome
+          key: tailcat-compile-${{ runner.os }}-${{ hashFiles('components/tailscale/__init__.py', 'microlink/components/microlink/CMakeLists.txt') }}
+          restore-keys: |
+            tailcat-compile-${{ runner.os }}-
+
+      - name: Make the build config
+        run: |
+          mkdir -p /tmp/tc
+          python3 - "$GITHUB_WORKSPACE" <<'PY'
+          import sys
+          ws = sys.argv[1]
+          s = open(f"{ws}/examples/tailcat.yaml").read()
+          s = s.replace("  - source: github://shanelord01/esphome-tailcat\n",
+                        f"  - source:\n      type: local\n      path: {ws}/components\n", 1)
+          s = s.replace("  # auth_key: !secret tailscale_auth_key", "  auth_key: !secret tailscale_auth_key", 1)
+          # ESP-IDF 6 has no json component, which microlink needs.
+          s = s.replace("    type: esp-idf\n", "    type: esp-idf\n    version: 5.5.7\n", 1)
+          assert "type: local" in s and "version: 5.5.7" in s and "\n  auth_key: !secret" in s
+          open("/tmp/tc/tc.yaml", "w").write(s)
+          PY
+          cat > /tmp/tc/secrets.yaml << 'EOF'
+          tailscale_auth_key: "tskey-auth-dummy-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+          tailcat_client_key: "nodekey:0000000000000000000000000000000000000000000000000000000000000001"
+          wifi_ssid: "DummySSID"
+          wifi_password: "DummyPassword"
+          api_encryption_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          ota_password: "DummyPassword"
+          web_password: "DummyPassword"
+          EOF
+
+      - name: Compile examples/tailcat.yaml
+        run: esphome compile /tmp/tc/tc.yaml

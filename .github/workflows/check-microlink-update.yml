@@ -1,4 +1,4 @@
-name: Check microlink upstream updates
+name: Check upstream updates
 
 on:
   schedule:
@@ -16,32 +16,30 @@ jobs:
       - name: Check for upstream changes
         id: check
         run: |
-          # The fork carries its own commits, so comparing HEAD SHAs would flag
-          # "changed" forever. Instead check whether upstream's HEAD is an
-          # ancestor of the fork's HEAD — only genuinely new upstream commits
-          # (not yet synced into the fork) count as a change.
-          git clone -q --filter=blob:none https://github.com/Csontikka/microlink.git fork
+          # esphome-tailcat's microlink, and the rest, come from Csontikka/esphome-tailscale, whose
+          # history this repository shares. Only upstream commits not yet merged here count.
+          git clone -q --filter=blob:none "https://github.com/${{ github.repository }}.git" fork
           cd fork
-          git remote add upstream https://github.com/CamM2325/microlink.git
-          git fetch -q upstream
+          git remote add upstream https://github.com/Csontikka/esphome-tailscale.git
+          git fetch -q upstream main
 
-          UPSTREAM_SHA=$(git rev-parse upstream/HEAD)
+          UPSTREAM_SHA=$(git rev-parse upstream/main)
           FORK_SHA=$(git rev-parse HEAD)
           echo "upstream=$UPSTREAM_SHA" >> $GITHUB_OUTPUT
           echo "fork=$FORK_SHA" >> $GITHUB_OUTPUT
 
           if git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
             echo "changed=false" >> $GITHUB_OUTPUT
-            echo "Fork contains upstream HEAD — up to date."
+            echo "Upstream main is merged here."
           else
             echo "changed=true" >> $GITHUB_OUTPUT
-            echo "Upstream has new commits!"
-            git log --oneline HEAD..upstream/HEAD | head -20
+            echo "Upstream has new commits:"
+            git log --oneline HEAD..upstream/main | head -20
           fi
 
       - name: Create issue if upstream changed
         if: steps.check.outputs.changed == 'true'
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
             const issues = await github.rest.issues.listForRepo({
@@ -54,8 +52,8 @@ jobs:
               await github.rest.issues.create({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                title: 'Microlink upstream has new updates',
-                body: `The upstream [CamM2325/microlink](https://github.com/CamM2325/microlink) has new commits not yet in the fork.\n\nUpstream: \`${{ steps.check.outputs.upstream }}\`\nFork: \`${{ steps.check.outputs.fork }}\`\n\n**Action needed:**\n1. Sync fork on GitHub (Csontikka/microlink → Sync fork)\n2. Review changes for breaking changes\n3. Copy updated microlink/ into this repo\n4. Test build + flash`,
+                title: 'esphome-tailscale upstream has new commits',
+                body: `[Csontikka/esphome-tailscale](https://github.com/Csontikka/esphome-tailscale) has commits not yet merged here.\n\nUpstream: \`${{ steps.check.outputs.upstream }}\`\nThis repository: \`${{ steps.check.outputs.fork }}\`\n\nMerge upstream main on a branch, run tools/check_hooks.py and the host tests, then build and flash.`,
                 labels: ['upstream-update']
               });
             }
