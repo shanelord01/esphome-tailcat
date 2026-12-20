@@ -44,10 +44,10 @@
 
 // 5.4 Messages
 // Constants
-static const uint8_t CONSTRUCTION[37] = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"; // The UTF-8 string literal "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s", 37 bytes of output
-static const uint8_t IDENTIFIER[34] = "WireGuard v1 zx2c4 Jason@zx2c4.com"; // The UTF-8 string literal "WireGuard v1 zx2c4 Jason@zx2c4.com", 34 bytes of output
-static const uint8_t LABEL_MAC1[8] = "mac1----"; // Label-Mac1 The UTF-8 string literal "mac1----", 8 bytes of output.
-static const uint8_t LABEL_COOKIE[8] = "cookie--"; // Label-Cookie The UTF-8 string literal "cookie--", 8 bytes of output
+static const uint8_t CONSTRUCTION[37] __attribute__((nonstring)) = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"; // The UTF-8 string literal "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s", 37 bytes of output
+static const uint8_t IDENTIFIER[34] __attribute__((nonstring)) = "WireGuard v1 zx2c4 Jason@zx2c4.com"; // The UTF-8 string literal "WireGuard v1 zx2c4 Jason@zx2c4.com", 34 bytes of output
+static const uint8_t LABEL_MAC1[8] __attribute__((nonstring)) = "mac1----"; // Label-Mac1 The UTF-8 string literal "mac1----", 8 bytes of output.
+static const uint8_t LABEL_COOKIE[8] __attribute__((nonstring)) = "cookie--"; // Label-Cookie The UTF-8 string literal "cookie--", 8 bytes of output
 
 static const char *base64_lookup = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -149,7 +149,6 @@ struct wireguard_peer *peer_lookup_by_handshake(struct wireguard_device *device,
 	for (x=0; x < WIREGUARD_MAX_PEERS; x++) {
 		tmp = &device->peers[x];
 		if (tmp->valid) {
-			wireguard_expire_handshake(tmp);
 			if (tmp->handshake.valid && tmp->handshake.initiator && (tmp->handshake.local_index == receiver)) {
 				result = tmp;
 				break;
@@ -318,53 +317,7 @@ static void wireguard_kdf3(uint8_t *tau1, uint8_t *tau2, uint8_t *tau3, const ui
 	crypto_zero(output, sizeof(output));
 }
 
-bool wireguard_check_replay(struct wireguard_keypair *keypair, uint64_t seq) {
-	// Implementation of packet replay window - as per RFC2401
-	// Adapted from code in Appendix C at https://tools.ietf.org/html/rfc2401
-	uint64_t diff;   /* was uint32_t: a counter jump beyond 2^32 wrapped and let an old counter back in */
-	bool result = false;
-	if (seq >= REJECT_AFTER_MESSAGES) return false;
-	size_t ReplayWindowSize = sizeof(keypair->replay_bitmap) * CHAR_BIT; // 32 bits
-
-	// WireGuard data packet counter starts from 0 but algorithm expects packet numbers to start from 1
-	seq++;
-
-	if (seq != 0) {
-		if (seq > keypair->replay_counter) {
-			// new larger sequence number
-			diff = seq - keypair->replay_counter;
-			if (diff < ReplayWindowSize) {
-				// In window
-				keypair->replay_bitmap <<= diff;
-				// set bit for this packet
-				keypair->replay_bitmap |= 1;
-			} else {
-				// This packet has a "way larger"
-				keypair->replay_bitmap = 1;
-			}
-			keypair->replay_counter = seq;
-			// larger is good
-			result = true;
-		} else {
-			diff = keypair->replay_counter - seq;
-			if (diff < ReplayWindowSize) {
-				if (keypair->replay_bitmap & ((uint32_t)1 << diff)) {
-					// already seen
-				} else {
-					// mark as seen
-					keypair->replay_bitmap |= ((uint32_t)1 << diff);
-					// out of order but good
-					result = true;
-				}
-			} else {
-				// too old or wrapped
-			}
-		}
-	} else {
-		// first == 0 or wrapped
-	}
-	return result;
-}
+/* wireguard_check_replay() lives in wireguard-filter.c (host-testable). */
 
 struct wireguard_keypair *get_peer_keypair_for_idx(struct wireguard_peer *peer, uint32_t idx) {
 	if (peer->curr_keypair.valid && peer->curr_keypair.local_index == idx) {
@@ -397,7 +350,11 @@ static uint32_t wireguard_generate_unique_index(struct wireguard_device *device)
 					(result == peer->prev_keypair.local_index) ||
 					(result == peer->next_keypair.local_index) ||
 					(result == peer->handshake.local_index);
-			if (existing) break;   /* a later peer must not overwrite a collision found here */
+			if (existing) {
+				// Index already in use - regenerate (previously only the LAST
+				// peer slot was effectively checked).
+				break;
+			}
 		}
 	} while (existing);
 
@@ -423,46 +380,10 @@ static bool wireguard_generate_public_key(uint8_t *public_key, const uint8_t *pr
 	return result;
 }
 
-/* esphome-tailcat: the keys of one local identity. Identity 0 lives in the device fields
- * (unchanged layout for existing callers), identity 1 in device->second. */
-struct local_keys {
-	const uint8_t *public_key;
-	const uint8_t *private_key;
-	const uint8_t *label_mac1_key;
-	const uint8_t *label_cookie_key;
-};
-
-static bool get_local_keys(const struct wireguard_device *device, uint8_t identity, struct local_keys *k) {
-	if (identity == WIREGUARD_IDENTITY_DEVICE && device->valid) {
-		k->public_key = device->public_key;
-		k->private_key = device->private_key;
-		k->label_mac1_key = device->label_mac1_key;
-		k->label_cookie_key = device->label_cookie_key;
-		return true;
-	}
-	if (identity == WIREGUARD_IDENTITY_SECOND && device->valid && device->second.valid) {
-		k->public_key = device->second.public_key;
-		k->private_key = device->second.private_key;
-		k->label_mac1_key = device->second.label_mac1_key;
-		k->label_cookie_key = device->second.label_cookie_key;
-		return true;
-	}
-	return false;
-}
-
-bool wireguard_identity_valid(const struct wireguard_device *device, uint8_t identity) {
-	struct local_keys k;
-	return get_local_keys(device, identity, &k);
-}
-
-bool wireguard_check_mac1(struct wireguard_device *device, uint8_t identity, const uint8_t *data, size_t len, const uint8_t *mac1) {
+bool wireguard_check_mac1(struct wireguard_device *device, const uint8_t *data, size_t len, const uint8_t *mac1) {
 	bool result = false;
 	uint8_t calculated[WIREGUARD_COOKIE_LEN];
-	struct local_keys k;
-	if (!get_local_keys(device, identity, &k)) {
-		return false;
-	}
-	wireguard_mac(calculated, data, len, k.label_mac1_key, WIREGUARD_SESSION_KEY_LEN);
+	wireguard_mac(calculated, data, len, device->label_mac1_key, WIREGUARD_SESSION_KEY_LEN);
 	if (crypto_equal(calculated, mac1, WIREGUARD_COOKIE_LEN)) {
 		result = true;
 	}
@@ -488,61 +409,33 @@ void keypair_destroy(struct wireguard_keypair *keypair) {
 	keypair->valid = false;
 }
 
-struct wireguard_keypair *keypair_update(struct wireguard_peer *peer, struct wireguard_keypair *received_keypair) {
+void keypair_update(struct wireguard_peer *peer, struct wireguard_keypair *received_keypair) {
 	bool key_is_next = (received_keypair == &peer->next_keypair);
 	if (key_is_next) {
 		peer->prev_keypair = peer->curr_keypair;
 		peer->curr_keypair = peer->next_keypair;
 		keypair_destroy(&peer->next_keypair);
-		return &peer->curr_keypair;   /* the caller's pointer now addresses a zeroed slot */
-	}
-	return received_keypair;
-}
-
-bool wireguard_keypair_expired(const struct wireguard_keypair *keypair) {
-	return keypair->valid &&
-		(wireguard_expired(keypair->keypair_millis, REJECT_AFTER_TIME) ||
-		 keypair->sending_counter >= REJECT_AFTER_MESSAGES);
-}
-
-void wireguard_destroy_handshake(struct wireguard_peer *peer) {
-	crypto_zero(&peer->handshake, sizeof(peer->handshake));
-	crypto_zero(peer->handshake_mac1, sizeof(peer->handshake_mac1));
-	peer->handshake_mac1_valid = false;
-}
-
-void wireguard_expire_handshake(struct wireguard_peer *peer) {
-	if (peer->handshake.valid && wireguard_expired(peer->handshake.created_millis, REJECT_AFTER_TIME * 3)) {
-		wireguard_destroy_handshake(peer);
 	}
 }
 
-void wireguard_expire_keys(struct wireguard_peer *peer) {
-	wireguard_expire_handshake(peer);
-	struct wireguard_keypair *keys[] = { &peer->curr_keypair, &peer->prev_keypair, &peer->next_keypair };
-	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
-		if (wireguard_keypair_expired(keys[i])) keypair_destroy(keys[i]);
-	}
-}
-
-static void add_new_keypair(struct wireguard_peer *peer, struct wireguard_keypair new_keypair) {
-	if (new_keypair.initiator) {
+// new_keypair by pointer: a by-value copy would leave the session keys in
+// another stack frame nobody wipes.
+static void add_new_keypair(struct wireguard_peer *peer, const struct wireguard_keypair *new_keypair) {
+	if (new_keypair->initiator) {
 		if (peer->next_keypair.valid) {
 			peer->prev_keypair = peer->next_keypair;
 			keypair_destroy(&peer->next_keypair);
 		} else  {
 			peer->prev_keypair = peer->curr_keypair;
 		}
-		peer->curr_keypair = new_keypair;
+		peer->curr_keypair = *new_keypair;
 	} else {
-		peer->next_keypair =  new_keypair;
+		peer->next_keypair = *new_keypair;
 		keypair_destroy(&peer->prev_keypair);
 	}
 }
 
-bool wireguard_start_session(struct wireguard_peer *peer, bool initiator) {
-	wireguard_expire_handshake(peer);
-	if (!peer->handshake.valid) return false;
+void wireguard_start_session(struct wireguard_peer *peer, bool initiator) {
 	struct wireguard_handshake *handshake = &peer->handshake;
 	struct wireguard_keypair new_keypair;
 
@@ -572,11 +465,17 @@ bool wireguard_start_session(struct wireguard_peer *peer, bool initiator) {
 	new_keypair.valid = true;
 
 	// Eprivi = Epubi = Eprivr = Epubr = Ci = Cr := E
-	wireguard_destroy_handshake(peer);
+	crypto_zero(handshake->ephemeral_private, WIREGUARD_PUBLIC_KEY_LEN);
+	crypto_zero(handshake->remote_ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+	crypto_zero(handshake->hash, WIREGUARD_HASH_LEN);
+	crypto_zero(handshake->chaining_key, WIREGUARD_HASH_LEN);
+	handshake->remote_index = 0;
+	handshake->local_index = 0;
+	handshake->valid = false;
 
-	add_new_keypair(peer, new_keypair);
+	add_new_keypair(peer, &new_keypair);
+	// The keys now live only in the peer's keypair slots
 	crypto_zero(&new_keypair, sizeof(new_keypair));
-	return true;
 }
 
 uint8_t wireguard_get_message_type(const uint8_t *data, size_t len) {
@@ -612,8 +511,7 @@ uint8_t wireguard_get_message_type(const uint8_t *data, size_t len) {
 	return result;
 }
 
-struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_device *device, uint8_t identity, struct message_handshake_initiation *msg) {
-	struct local_keys local;
+struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_device *device, struct message_handshake_initiation *msg) {
 	struct wireguard_peer *ret_peer = NULL;
 	struct wireguard_peer *peer = NULL;
 	struct wireguard_handshake *handshake;
@@ -629,9 +527,6 @@ struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_dev
 	bool replay;
 
 	// We are the responder, other end is the initiator
-	if (!get_local_keys(device, identity, &local)) {
-		return NULL;
-	}
 
 	// Ci := Hash(Construction) (precalculated hash)
 	memcpy(chaining_key, construction_hash, WIREGUARD_HASH_LEN);
@@ -640,7 +535,7 @@ struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_dev
 	memcpy(hash, identifier_hash, WIREGUARD_HASH_LEN);
 
 	// Hi := Hash(Hi || Spubr)
-	wireguard_mix_hash(hash, local.public_key, WIREGUARD_PUBLIC_KEY_LEN);
+	wireguard_mix_hash(hash, device->public_key, WIREGUARD_PUBLIC_KEY_LEN);
 
 	 // Ci := Kdf1(Ci, Epubi)
 	wireguard_kdf1(chaining_key, chaining_key, msg->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
@@ -652,7 +547,7 @@ struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_dev
 	wireguard_mix_hash(hash, msg->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
 	// Calculate DH(Eprivi,Spubr)
-	wireguard_x25519(dh_calculation, local.private_key, e);
+	wireguard_x25519(dh_calculation, device->private_key, e);
 	if (!crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) {
 
 		// (Ci,k) := Kdf2(Ci,DH(Eprivi,Spubr))
@@ -664,11 +559,6 @@ struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_dev
 			wireguard_mix_hash(hash, msg->enc_static, sizeof(msg->enc_static));
 
 			peer = peer_lookup_by_pubkey(device, s);
-			// esphome-tailcat: only a peer bound to the identity the initiation was made for.
-			// The DH below would fail for any other, but this says so and skips the work.
-			if (peer && peer->identity != identity) {
-				peer = NULL;
-			}
 			if (peer) {
 				handshake = &peer->handshake;
 
@@ -684,10 +574,9 @@ struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_dev
 
 					// Check that timestamp is increasing and we haven't had too many initiations (should only get one per peer every 5 seconds max?)
 					replay = (memcmp(t, peer->greatest_timestamp, WIREGUARD_TAI64N_LEN) <= 0); // tai64n is big endian so we can use memcmp to compare
-					/* was (last_rx - now): the subtraction ran backwards, so the limiter never fired; the
-					 * first initiation after boot (greatest_timestamp still zero) must always pass. */
-					rate_limit = !crypto_equal(peer->greatest_timestamp, zero_key, WIREGUARD_TAI64N_LEN) &&
-						(uint32_t)(now - peer->last_initiation_rx) < (1000 / MAX_INITIATIONS_PER_SECOND);
+					// Elapsed time is (now - last); the old (last - now) wrapped, so the limit
+					// never applied. last_initiation_rx == 0 means none received yet.
+					rate_limit = (peer->last_initiation_rx != 0) && ((now - peer->last_initiation_rx) < (1000 / MAX_INITIATIONS_PER_SECOND));
 
 					if (!replay && !rate_limit) {
 						// Success! Copy everything to peer
@@ -700,7 +589,6 @@ struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_dev
 						memcpy(handshake->hash, hash, WIREGUARD_HASH_LEN);
 						memcpy(handshake->chaining_key, chaining_key, WIREGUARD_HASH_LEN);
 						handshake->remote_index = msg->sender;
-						handshake->created_millis = now;
 						handshake->valid = true;
 						handshake->initiator = false;
 						ret_peer = peer;
@@ -730,7 +618,6 @@ struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_dev
 }
 
 bool wireguard_process_handshake_response(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_response *src) {
-	wireguard_expire_handshake(peer);
 	struct wireguard_handshake *handshake = &peer->handshake;
 
 	bool result = false;
@@ -770,13 +657,8 @@ bool wireguard_process_handshake_response(struct wireguard_device *device, struc
 			wireguard_kdf1(chaining_key, chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
 
 			// Cr := Kdf1(Cr, DH(Eprivr, Spubi))
-			// CalculateDH(Eprivr, Spubi), with this peer's local identity
-			struct local_keys local;
-			if (get_local_keys(device, peer->identity, &local)) {
-				wireguard_x25519(dh_calculation, local.private_key, e);
-			} else {
-				crypto_zero(dh_calculation, sizeof(dh_calculation)); // fails the zero check below
-			}
+			// CalculateDH(Eprivr, Spubi)
+			wireguard_x25519(dh_calculation, device->private_key, e);
 			if (!crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) {
 				wireguard_kdf1(chaining_key, chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
 
@@ -853,11 +735,6 @@ bool wireguard_create_handshake_initiation(struct wireguard_device *device, stru
 
 	memset(dst, 0, sizeof(struct message_handshake_initiation));
 
-	struct local_keys local;
-	if (!get_local_keys(device, peer->identity, &local)) {
-		return false;
-	}
-
 	// Ci := Hash(Construction) (precalculated hash)
 	memcpy(handshake->chaining_key, construction_hash, WIREGUARD_HASH_LEN);
 
@@ -888,7 +765,7 @@ bool wireguard_create_handshake_initiation(struct wireguard_device *device, stru
 			wireguard_kdf2(handshake->chaining_key, key, handshake->chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
 
 			// msg.static := AEAD(k,0,Spubi, Hi)
-			wireguard_aead_encrypt(dst->enc_static, local.public_key, WIREGUARD_PUBLIC_KEY_LEN, handshake->hash, WIREGUARD_HASH_LEN, 0, key);
+			wireguard_aead_encrypt(dst->enc_static, device->public_key, WIREGUARD_PUBLIC_KEY_LEN, handshake->hash, WIREGUARD_HASH_LEN, 0, key);
 
 			// Hi := Hash(Hi || msg.static)
 			wireguard_mix_hash(handshake->hash, dst->enc_static, sizeof(dst->enc_static));
@@ -907,7 +784,6 @@ bool wireguard_create_handshake_initiation(struct wireguard_device *device, stru
 			dst->type = MESSAGE_HANDSHAKE_INITIATION;
 			dst->sender = wireguard_generate_unique_index(device);
 
-			handshake->created_millis = wireguard_sys_now();
 			handshake->valid = true;
 			handshake->initiator = true;
 			handshake->local_index = dst->sender;
@@ -939,7 +815,6 @@ bool wireguard_create_handshake_initiation(struct wireguard_device *device, stru
 }
 
 bool wireguard_create_handshake_response(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_response *dst) {
-	wireguard_expire_handshake(peer);
 	struct wireguard_handshake *handshake = &peer->handshake;
 	uint8_t key[WIREGUARD_SESSION_KEY_LEN];
 	uint8_t dh_calculation[WIREGUARD_PUBLIC_KEY_LEN];
@@ -1028,29 +903,21 @@ bool wireguard_create_handshake_response(struct wireguard_device *device, struct
 	return result;
 }
 
-void wireguard_create_cookie_reply(struct wireguard_device *device, uint8_t identity, struct message_cookie_reply *dst, const uint8_t *mac1, uint32_t index, uint8_t *source_addr_port, size_t source_length) {
+void wireguard_create_cookie_reply(struct wireguard_device *device, struct message_cookie_reply *dst, const uint8_t *mac1, uint32_t index, uint8_t *source_addr_port, size_t source_length) {
 	uint8_t cookie[WIREGUARD_COOKIE_LEN];
-	struct local_keys local;
 	crypto_zero(dst, sizeof(struct message_cookie_reply));
-	if (!get_local_keys(device, identity, &local)) {
-		return; // dst stays zeroed (type 0): the caller must not send it
-	}
 	dst->type = MESSAGE_COOKIE_REPLY;
 	dst->receiver = index;
 	wireguard_random_bytes(dst->nonce, COOKIE_NONCE_LEN);
 	generate_peer_cookie(device, cookie, source_addr_port, source_length);
-	// The initiator decrypts with the key derived from the public key it addressed (5.4.7)
-	wireguard_xaead_encrypt(dst->enc_cookie, cookie, WIREGUARD_COOKIE_LEN, mac1, WIREGUARD_COOKIE_LEN, dst->nonce, local.label_cookie_key);
-	crypto_zero(cookie, sizeof(cookie));
+	wireguard_xaead_encrypt(dst->enc_cookie, cookie, WIREGUARD_COOKIE_LEN, mac1, WIREGUARD_COOKIE_LEN, dst->nonce, device->label_cookie_key);
 }
 
-bool wireguard_peer_init(struct wireguard_device *device, struct wireguard_peer *peer, const uint8_t *public_key, const uint8_t *preshared_key, uint8_t identity) {
-	struct local_keys local;
+bool wireguard_peer_init(struct wireguard_device *device, struct wireguard_peer *peer, const uint8_t *public_key, const uint8_t *preshared_key) {
 	// Clear out structure
 	memset(peer, 0, sizeof(struct wireguard_peer));
 
-	if (get_local_keys(device, identity, &local)) {
-		peer->identity = identity;
+	if (device->valid) {
 		// Copy across the public key into our peer structure
 		memcpy(peer->public_key, public_key, WIREGUARD_PUBLIC_KEY_LEN);
 		if (preshared_key) {
@@ -1059,7 +926,7 @@ bool wireguard_peer_init(struct wireguard_device *device, struct wireguard_peer 
 			crypto_zero(peer->preshared_key, WIREGUARD_SESSION_KEY_LEN);
 		}
 
-		if (wireguard_x25519(peer->public_key_dh, local.private_key, peer->public_key) == 0) {
+		if (wireguard_x25519(peer->public_key_dh, device->private_key, peer->public_key) == 0) {
 			// Zero out handshake
 			memset(&peer->handshake, 0, sizeof(struct wireguard_handshake));
 			peer->handshake.valid = false;
@@ -1078,45 +945,6 @@ bool wireguard_peer_init(struct wireguard_device *device, struct wireguard_peer 
 		}
 	}
 	return peer->valid;
-}
-
-bool wireguard_device_set_identity(struct wireguard_device *device, const uint8_t *private_key) {
-	struct wireguard_identity id;
-	bool ok;
-	int x;
-	if (!device->valid || !private_key) {
-		return false;
-	}
-	// Keys are fixed per peer at wireguard_peer_init; changing identity 1 under live peers
-	// would leave their precomputed DH on the old key.
-	for (x = 0; x < WIREGUARD_MAX_PEERS; x++) {
-		if (device->peers[x].valid && device->peers[x].identity == WIREGUARD_IDENTITY_SECOND) {
-			return false;
-		}
-	}
-	memset(&id, 0, sizeof(id));
-	memcpy(id.private_key, private_key, WIREGUARD_PRIVATE_KEY_LEN);
-	wireguard_clamp_private_key(id.private_key);
-	ok = wireguard_generate_public_key(id.public_key, id.private_key);
-	// The same public key twice would make mac1 match both identities.
-	if (ok && crypto_equal(id.public_key, device->public_key, WIREGUARD_PUBLIC_KEY_LEN)) {
-		ok = false;
-	}
-	if (ok) {
-		wireguard_mac_key(id.label_mac1_key, id.public_key, LABEL_MAC1, sizeof(LABEL_MAC1));
-		wireguard_mac_key(id.label_cookie_key, id.public_key, LABEL_COOKIE, sizeof(LABEL_COOKIE));
-		// Readers check valid first: write the keys while it is false, then publish.
-		device->second.valid = false;
-		__sync_synchronize();
-		memcpy(device->second.public_key, id.public_key, WIREGUARD_PUBLIC_KEY_LEN);
-		memcpy(device->second.private_key, id.private_key, WIREGUARD_PRIVATE_KEY_LEN);
-		memcpy(device->second.label_mac1_key, id.label_mac1_key, WIREGUARD_SESSION_KEY_LEN);
-		memcpy(device->second.label_cookie_key, id.label_cookie_key, WIREGUARD_SESSION_KEY_LEN);
-		__sync_synchronize();
-		device->second.valid = true;
-	}
-	crypto_zero(&id, sizeof(id));
-	return ok;
 }
 
 bool wireguard_device_init(struct wireguard_device *device, const uint8_t *private_key) {
@@ -1138,16 +966,8 @@ bool wireguard_device_init(struct wireguard_device *device, const uint8_t *priva
 	return device->valid;
 }
 
-void wireguard_encrypt_packet(uint8_t *dst, const uint8_t *src, size_t src_len, struct wireguard_keypair *keypair) {
-	wireguard_aead_encrypt(dst, src, src_len, NULL, 0, keypair->sending_counter, keypair->sending_key);
-	keypair->sending_counter++;
-}
-
 bool wireguard_decrypt_packet(uint8_t *dst, const uint8_t *src, size_t src_len, uint64_t counter, struct wireguard_keypair *keypair) {
-	if (src_len < WIREGUARD_AUTHTAG_LEN || counter >= REJECT_AFTER_MESSAGES) return false;
-	if (!wireguard_aead_decrypt(dst, src, src_len, NULL, 0, counter, keypair->receiving_key)) return false;
-	/* Replay window only after authentication, and before any peer state is touched by the caller. */
-	return wireguard_check_replay(keypair, counter);
+	return wireguard_aead_decrypt(dst, src, src_len, NULL, 0, counter, keypair->receiving_key);
 }
 
 bool wireguard_base64_decode(const char *str, uint8_t *out, size_t *outlen) {
@@ -1223,38 +1043,3 @@ bool wireguard_base64_decode(const char *str, uint8_t *out, size_t *outlen) {
 	return result;
 }
 
-bool wireguard_base64_encode(const uint8_t *in, size_t inlen, char *out, size_t *outlen) {
-	bool result = false;
-	int read_offset = 0;
-	int write_offset = 0;
-	uint8_t byte1, byte2, byte3;
-	uint32_t tmp;
-	char c;
-	size_t len = 4 * ((inlen + 2) / 3);
-	int padding = (3 - (inlen % 3));
-	if (padding > 2) padding = 0;
-	if (*outlen > len) {
-
-		while (read_offset < inlen) {
-			// Read three bytes
-			byte1 = (read_offset < inlen) ? in[read_offset++] : 0;
-			byte2 = (read_offset < inlen) ? in[read_offset++] : 0;
-			byte3 = (read_offset < inlen) ? in[read_offset++] : 0;
-			// Turn into 24 bit intermediate
-			tmp = (byte1 << 16) | (byte2 << 8) | (byte3);
-			// Write out 4 characters each representing 6 bits of input
-			out[write_offset++] = base64_lookup[(tmp >> 18) & 0x3F];
-			out[write_offset++] = base64_lookup[(tmp >> 12) & 0x3F];
-			c = (write_offset < len - padding) ? base64_lookup[(tmp >> 6) & 0x3F] : '=';
-			out[write_offset++] = c;
-			c = (write_offset < len - padding) ? base64_lookup[(tmp) & 0x3F] : '=';
-			out[write_offset++] = c;
-		}
-		out[len] = '\0';
-		*outlen = len;
-		result = true;
-	} else {
-		// Not enough data to put in base64 and null terminate
-	}
-	return result;
-}

@@ -36,15 +36,13 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdbool.h>
-#include "sdkconfig.h"
 
-// Peers are allocated statically inside the device structure to avoid malloc.
-// The cap MUST match microlink's peer table (CONFIG_ML_MAX_PEERS, driven by the
-// ESPHome `max_peers:` option): a smaller WG table silently strands peers 17+
-// in a discovered-but-sessionless state — DISCO ping still pongs, but every
-// TCP connection to/from them times out (wireguardif_add_peer -> ERR_MEM,
-// wg_peer_index stays -1). Each slot costs ~0.9 KB inside wireguard_device.
-#ifdef CONFIG_ML_MAX_PEERS
+// Peers are allocated statically inside the device structure to avoid malloc
+// Increased from 1 to support multiple Tailscale peers (10 peers for larger networks)
+/* Follow MicroLink's peer-table size so every tracked peer can get a tunnel
+ * (it used to be fixed at 16 while CONFIG_ML_MAX_PEERS allowed up to 64). */
+#include "sdkconfig.h"
+#if defined(CONFIG_ML_MAX_PEERS) && CONFIG_ML_MAX_PEERS > 16
 #define WIREGUARD_MAX_PEERS CONFIG_ML_MAX_PEERS
 #else
 #define WIREGUARD_MAX_PEERS 16
@@ -69,14 +67,6 @@ void wireguard_random_bytes(void *bytes, size_t size);
 // The Wireguard implementation doesn't strictly need this to be a time, but instead an increasing value
 // The remote end of the Wireguard tunnel will use this value in handshake replay detection
 void wireguard_tai64n_now(uint8_t *output);
-
-// Set the base seconds offset added to esp_timer_get_time() inside
-// wireguard_tai64n_now(). The higher layer must supply a value that is
-// strictly greater than the maximum timestamp emitted in any previous
-// boot (otherwise peers reject our handshakes as replays). Real SNTP
-// wall-clock is ideal; an NVS-persisted per-boot counter is the
-// fallback used by microlink when the clock has not yet synced.
-void wireguard_set_tai64n_base_seconds(uint64_t base_seconds);
 
 // Is the system under load - i.e. should we generate cookie reply message in response to initiation messages
 bool wireguard_is_under_load();

@@ -17,14 +17,13 @@
 #include "microlink_internal.h"
 #include "esp_log.h"
 #include "esp_random.h"
-#include "mbedtls/chacha20.h"
-#include "mbedtls/chachapoly.h"
+#include "ml_noise_aead.h"
 #include <string.h>
 
 static const char *TAG = "ml_noise";
 
-/* X25519 from ml_x25519.h */
-#include "ml_x25519.h"
+/* X25519 from x25519.h */
+#include "x25519.h"
 
 /* BLAKE2s from wireguard-lwip (RFC 7693 reference implementation) */
 #include "blake2s.h"
@@ -149,69 +148,7 @@ static void noise_mix_key(uint8_t ck[32], uint8_t k[32], const uint8_t *dh_outpu
  * ChaCha20-Poly1305 AEAD (Noise uses 64-bit nonce, padded to 96-bit)
  * ========================================================================== */
 
-static int chacha20poly1305_encrypt(const uint8_t *key, uint64_t nonce,
-                                      const uint8_t *ad, size_t ad_len,
-                                      const uint8_t *plaintext, size_t pt_len,
-                                      uint8_t *ciphertext) {
-    /* Tailscale nonce: 4 bytes zeros + 8 bytes BIG-endian counter
-     * Matches Go: binary.BigEndian.PutUint64(n[4:], counter)
-     * V1 uses __builtin_bswap64 for the same effect */
-    uint8_t nonce_bytes[12];
-    memset(nonce_bytes, 0, 4);
-    nonce_bytes[4]  = (nonce >> 56) & 0xFF;
-    nonce_bytes[5]  = (nonce >> 48) & 0xFF;
-    nonce_bytes[6]  = (nonce >> 40) & 0xFF;
-    nonce_bytes[7]  = (nonce >> 32) & 0xFF;
-    nonce_bytes[8]  = (nonce >> 24) & 0xFF;
-    nonce_bytes[9]  = (nonce >> 16) & 0xFF;
-    nonce_bytes[10] = (nonce >> 8) & 0xFF;
-    nonce_bytes[11] = nonce & 0xFF;
-
-    mbedtls_chachapoly_context ctx;
-    mbedtls_chachapoly_init(&ctx);
-    mbedtls_chachapoly_setkey(&ctx, key);
-
-    /* ciphertext layout: encrypted_data(pt_len) + tag(16) */
-    int ret = mbedtls_chachapoly_encrypt_and_tag(&ctx,
-                pt_len, nonce_bytes, ad, ad_len,
-                plaintext, ciphertext, ciphertext + pt_len);
-
-    mbedtls_chachapoly_free(&ctx);
-    return ret;
-}
-
-static int chacha20poly1305_decrypt(const uint8_t *key, uint64_t nonce,
-                                      const uint8_t *ad, size_t ad_len,
-                                      const uint8_t *ciphertext, size_t ct_len,
-                                      uint8_t *plaintext) {
-    if (ct_len < 16) return -1;
-
-    /* Tailscale nonce: 4 bytes zeros + 8 bytes BIG-endian counter */
-    uint8_t nonce_bytes[12];
-    memset(nonce_bytes, 0, 4);
-    nonce_bytes[4]  = (nonce >> 56) & 0xFF;
-    nonce_bytes[5]  = (nonce >> 48) & 0xFF;
-    nonce_bytes[6]  = (nonce >> 40) & 0xFF;
-    nonce_bytes[7]  = (nonce >> 32) & 0xFF;
-    nonce_bytes[8]  = (nonce >> 24) & 0xFF;
-    nonce_bytes[9]  = (nonce >> 16) & 0xFF;
-    nonce_bytes[10] = (nonce >> 8) & 0xFF;
-    nonce_bytes[11] = nonce & 0xFF;
-
-    size_t payload_len = ct_len - 16;
-    const uint8_t *tag = ciphertext + payload_len;
-
-    mbedtls_chachapoly_context ctx;
-    mbedtls_chachapoly_init(&ctx);
-    mbedtls_chachapoly_setkey(&ctx, key);
-
-    int ret = mbedtls_chachapoly_auth_decrypt(&ctx,
-                payload_len, nonce_bytes, ad, ad_len,
-                tag, ciphertext, plaintext);
-
-    mbedtls_chachapoly_free(&ctx);
-    return ret;
-}
+/* noise_aead_encrypt() / noise_aead_decrypt() live in ml_noise_aead.h. */
 
 /* ============================================================================
  * Noise IK Handshake
@@ -254,7 +191,7 @@ void ml_noise_init(ml_noise_state_t *state,
     state->local_ephemeral_private[0] &= 248;
     state->local_ephemeral_private[31] &= 127;
     state->local_ephemeral_private[31] |= 64;
-    ml_x25519_base(state->local_ephemeral_public, state->local_ephemeral_private, 1);
+    x25519_base(state->local_ephemeral_public, state->local_ephemeral_private, 1);
 
     state->handshake_complete = false;
 
@@ -285,27 +222,27 @@ esp_err_t ml_noise_write_msg1(ml_noise_state_t *state, uint8_t *out, size_t *out
 
     /* es: DH(ephemeral, remote_static) */
     uint8_t dh_output[32];
-    ml_x25519(dh_output, state->local_ephemeral_private, state->remote_static_public, 1);
+    x25519(dh_output, state->local_ephemeral_private, state->remote_static_public, 1);
 
     uint8_t k[32];
     noise_mix_key(state->ck, k, dh_output);
     memset(dh_output, 0, 32);
 
     /* s: Encrypt and send static public key (32 + 16 MAC = 48 bytes) */
-    chacha20poly1305_encrypt(k, 0, state->h, 32,
-                              state->local_static_public, 32,
-                              out + pos);
+    noise_aead_encrypt(k, 0, state->h, 32,
+                        state->local_static_public, 32,
+                        out + pos);
     noise_mix_hash(state->h, out + pos, 48);
     pos += 48;
 
     /* ss: DH(static, remote_static) */
-    ml_x25519(dh_output, state->local_static_private, state->remote_static_public, 1);
+    x25519(dh_output, state->local_static_private, state->remote_static_public, 1);
     noise_mix_key(state->ck, k, dh_output);
     memset(dh_output, 0, 32);
 
     /* Empty payload encrypted (just the 16-byte auth tag) */
-    chacha20poly1305_encrypt(k, 0, state->h, 32,
-                              NULL, 0, out + pos);
+    noise_aead_encrypt(k, 0, state->h, 32,
+                        NULL, 0, out + pos);
     noise_mix_hash(state->h, out + pos, 16);
     pos += 16;
 
@@ -325,8 +262,10 @@ esp_err_t ml_noise_write_msg1(ml_noise_state_t *state, uint8_t *out, size_t *out
  * Matches v1's noise_read_message_2() exactly.
  */
 esp_err_t ml_noise_read_msg2(ml_noise_state_t *state, const uint8_t *msg, size_t len) {
-    if (len < 32 + 16) {
-        ESP_LOGE(TAG, "Noise msg2 too short: %d (need >= 48)", (int)len);
+    /* IK msg2 carries an empty payload: anything but exactly 48 bytes would
+     * make the decrypt below write len-48 bytes through its NULL output. */
+    if (len != 32 + 16) {
+        ESP_LOGE(TAG, "Noise msg2 length %d (need exactly 48)", (int)len);
         return ESP_FAIL;
     }
 
@@ -341,19 +280,19 @@ esp_err_t ml_noise_read_msg2(ml_noise_state_t *state, const uint8_t *msg, size_t
     offset += 32;
 
     /* ee: DH(our_ephemeral, their_ephemeral) */
-    ml_x25519(dh_output, state->local_ephemeral_private, remote_ephemeral, 1);
+    x25519(dh_output, state->local_ephemeral_private, remote_ephemeral, 1);
     noise_mix_key(state->ck, k, dh_output);
 
     /* se: DH(our_static, their_ephemeral) */
-    ml_x25519(dh_output, state->local_static_private, remote_ephemeral, 1);
+    x25519(dh_output, state->local_static_private, remote_ephemeral, 1);
     noise_mix_key(state->ck, k, dh_output);
     memset(dh_output, 0, 32);
 
     /* Decrypt payload (should be empty for IK — just 16-byte auth tag) */
     size_t ciphertext_len = len - offset;
-    if (chacha20poly1305_decrypt(k, 0, state->h, 32,
-                                  msg + offset, ciphertext_len,
-                                  NULL) != 0) {
+    if (noise_aead_decrypt(k, 0, state->h, 32,
+                            msg + offset, ciphertext_len,
+                            NULL) != 0) {
         ESP_LOGE(TAG, "Noise msg2 auth tag verification failed");
         memset(k, 0, 32);
         return ESP_ERR_INVALID_MAC;
@@ -379,8 +318,8 @@ esp_err_t ml_noise_encrypt(const uint8_t *key, uint64_t nonce,
                             const uint8_t *ad, size_t ad_len,
                             const uint8_t *plaintext, size_t pt_len,
                             uint8_t *ciphertext) {
-    if (chacha20poly1305_encrypt(key, nonce, ad, ad_len,
-                                  plaintext, pt_len, ciphertext) != 0) {
+    if (noise_aead_encrypt(key, nonce, ad, ad_len,
+                            plaintext, pt_len, ciphertext) != 0) {
         ESP_LOGE(TAG, "Noise encrypt failed");
         return ESP_FAIL;
     }
@@ -391,9 +330,9 @@ esp_err_t ml_noise_decrypt(const uint8_t *key, uint64_t nonce,
                             const uint8_t *ad, size_t ad_len,
                             const uint8_t *ciphertext, size_t ct_len,
                             uint8_t *plaintext) {
-    if (chacha20poly1305_decrypt(key, nonce, ad, ad_len,
-                                  ciphertext, ct_len, plaintext) != 0) {
-        ESP_LOGE(TAG, "Noise decrypt failed (nonce=%llu)", (unsigned long long)nonce);
+    if (noise_aead_decrypt(key, nonce, ad, ad_len,
+                            ciphertext, ct_len, plaintext) != 0) {
+        ESP_LOGE(TAG, "Noise decrypt failed (nonce=%lu)", (unsigned long)nonce);
         return ESP_ERR_INVALID_MAC;
     }
     return ESP_OK;

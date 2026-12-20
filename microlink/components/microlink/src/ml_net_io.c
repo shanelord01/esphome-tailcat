@@ -53,7 +53,10 @@ static void route_udp_packet(microlink_t *ml, uint8_t *data, size_t len,
                               uint32_t src_ip, uint16_t src_port) {
     pkt_type_t type = classify_packet(data, len);
 
-    /* Log ALL direct UDP packets for debugging */
+    /* Per-packet trace, kept at DEBUG. At INFO this line is emitted for every
+     * tunnelled packet, and the UART write blocks the receive task for roughly
+     * 6 ms per packet at 115200 baud — on its own that caps the datapath at
+     * ~165 pps and backs the lwIP UDP mailbox up behind it. */
     ESP_LOGD(TAG, "UDP RX: %d bytes from %d.%d.%d.%d:%d type=%s hdr=%02x",
              (int)len,
              (int)((src_ip >> 24) & 0xFF), (int)((src_ip >> 16) & 0xFF),
@@ -80,15 +83,15 @@ static void route_udp_packet(microlink_t *ml, uint8_t *data, size_t len,
     case PKT_DISCO:
         if (xQueueSend(ml->disco_rx_queue, &pkt, 0) != pdTRUE) {
             free(data);
+        } else {
+            ml_wg_mgr_wake(ml);
         }
         break;
     case PKT_WIREGUARD:
         if (xQueueSend(ml->wg_rx_queue, &pkt, 0) != pdTRUE) {
-            static uint32_t wg_rx_drops = 0;
-            if ((++wg_rx_drops & 0x1F) == 1)
-                ESP_LOGW(TAG, "WG-RX(direct) queue full: dropped %lu",
-                         (unsigned long)wg_rx_drops);
-            free(data);  /* Queue full, drop */
+            free(data);
+        } else {
+            ml_wg_mgr_wake(ml);
         }
         break;
     default:
@@ -107,7 +110,9 @@ void ml_net_io_task(void *arg) {
 
         /* ---- UDP sockets via select() ---- */
         fd_set read_fds;
-        struct timeval tv = { .tv_sec = 0, .tv_usec = 50000 };  /* 50ms select timeout */
+        /* Data wakes select() immediately; the timeout only bounds how
+         * quickly a stop request or a newly created socket is noticed. */
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 500000 };
         int max_fd = -1;
 
         FD_ZERO(&read_fds);
@@ -146,27 +151,25 @@ void ml_net_io_task(void *arg) {
         }
         if (sel == 0) continue;  /* Timeout */
 
-        /* Process DISCO UDP socket */
+        /* Process DISCO UDP socket. This socket carries every tunnelled
+         * packet, so drain it rather than taking one datagram per select()
+         * round: that put a full select() and a scheduler round trip in front
+         * of each packet. Bounded so one busy socket cannot starve the rest
+         * of the loop. */
         if (ml->disco_sock4 >= 0 && FD_ISSET(ml->disco_sock4, &read_fds)) {
-            struct sockaddr_in src_addr;
-            socklen_t addr_len = sizeof(src_addr);
-            int n = ml_recvfrom(ml->disco_sock4, udp_buf, sizeof(udp_buf), 0,
-                             (struct sockaddr *)&src_addr, &addr_len);
-            if (n > 0) {
-                /* PSRAM, not plain malloc(): with SPIRAM_MALLOC_ALWAYSINTERNAL
-                 * a ~1.4 KB copy lands in internal RAM, and this socket also
-                 * carries the WireGuard data plane. A download through an exit
-                 * node fills wg_rx_queue (32 deep) faster than the WG task
-                 * drains it, so up to ~45 KB of internal RAM sat in queued
-                 * copies -- free internal RAM measured down to 4.5 KB on the
-                 * reference router, where the WiFi driver's buffers live. */
-                uint8_t *pkt_data = ml_psram_malloc(n);
-                if (pkt_data) {
-                    memcpy(pkt_data, udp_buf, n);
-                    uint32_t src_ip = ntohl(src_addr.sin_addr.s_addr);
-                    uint16_t src_port = ntohs(src_addr.sin_port);
-                    route_udp_packet(ml, pkt_data, n, src_ip, src_port);
-                }
+            for (int drained = 0; drained < 32; drained++) {
+                struct sockaddr_in src_addr;
+                socklen_t addr_len = sizeof(src_addr);
+                int n = ml_recvfrom(ml->disco_sock4, udp_buf, sizeof(udp_buf),
+                                    MSG_DONTWAIT,
+                                    (struct sockaddr *)&src_addr, &addr_len);
+                if (n <= 0) break;
+                uint8_t *pkt_data = malloc(n);
+                if (!pkt_data) break;
+                memcpy(pkt_data, udp_buf, n);
+                uint32_t src_ip = ntohl(src_addr.sin_addr.s_addr);
+                uint16_t src_port = ntohs(src_addr.sin_port);
+                route_udp_packet(ml, pkt_data, n, src_ip, src_port);
             }
         }
 
@@ -220,6 +223,5 @@ void ml_net_io_task(void *arg) {
     }
 
     ESP_LOGI(TAG, "Net I/O task exiting");
-    ml_task_exiting(ml);
-    vTaskDelete(NULL);
+    ml_task_exit(ml, ML_TASK_BIT_NET_IO);
 }
