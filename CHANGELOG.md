@@ -10,6 +10,18 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Security
+
+- The tailnet's ACLs are enforced on the device. New TCP connections, UDP and pings from a tailnet peer must match the packet filter the control server sends.
+- A `login_server` with no scheme now uses https. `http://` still works and logs a warning.
+- IP forwarding is off, so tailnet peers can no longer send packets through the device into its LAN.
+- Telemetry is removed. `disable_telemetry` is still accepted and ignored.
+- Fixes from the 20 Dec 2026 audit: forged STUN responses and replayed disco pongs can no longer move endpoints, relay pings no longer write to the TLS session from two tasks, oversized or split relay frames no longer drop the connection or fill memory, one key can no longer serve both the tailnet and Tailcat, relayed replies to Tailcat clients no longer need the tailnet relay, unchanged peers no longer rewrite flash, and malformed control messages can no longer overflow a buffer, hang the device on a date or exhaust its stack.
+
+### Changed
+
+- The examples set an API encryption key, an OTA password and a web server login. Add `api_encryption_key`, `ota_password` and `web_password` to `secrets.yaml`.
+
 ## [0.5.38] — 2026-12-06
 
 ### Changed

@@ -29,8 +29,9 @@ compatible coordinator without touching Tailscale SaaS.
 The Noise server pubkey is fetched dynamically, so every Headscale
 install works without baking a per-install key into the firmware.
 This harness binds Headscale to host port **80** to match the
-compose file's `80:80` mapping; `login_server` also accepts explicit
-ports (`host:port` or `http://host:port`) if you remap it.
+compose file's `80:80` mapping, so `login_server` must start with
+`http://` (a bare host means https). The device logs a warning for
+plain http. Explicit ports (`http://host:port`) work if you remap it.
 
 ## Prerequisites
 

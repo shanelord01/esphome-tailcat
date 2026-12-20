@@ -114,6 +114,14 @@ Tailcat server, alone or beside the tailnet when `auth_key` is set. It needs `ps
 
 `login_server`, `derp_region` and `netcheck_override` are for the tailnet. Without `auth_key` they apply once a key is entered at run time (the `auth_key` text entity).
 
+Differences from esphome-tailscale:
+
+- A `login_server` with no scheme uses https. Plain `http://` still works but logs a warning: the
+  control server's key is then fetched unauthenticated, so anyone on the path can take the auth
+  key.
+- The device enforces your tailnet's ACLs on what reaches it over the tailnet.
+- No telemetry. `disable_telemetry` is accepted and ignored.
+
 Entities for Tailcat:
 
 | Platform | Key | What it does |
@@ -162,6 +170,9 @@ tasks): not measured separately yet.
 - The first region pick fetches the map over Wi-Fi or Ethernet, not over a cellular modem.
 - Clients can reach the device only. IPv4 from the tunnel is dropped and IPv6 forwarding is off,
   so the tunnel is no way into the rest of the network or the tailnet.
+- Beside a tailnet, the device enforces the tailnet's ACLs on new connections, UDP and pings to
+  it, over IPv4. Nothing new gets in until the control server has sent its filter. Still set an API encryption key, an OTA password and a web server login, as the
+  examples do. Tailnet peers reach the device only, not the LAN behind it.
 
 ## Contributing
 

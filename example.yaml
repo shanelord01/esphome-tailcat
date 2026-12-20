@@ -70,10 +70,17 @@ logger:
   level: DEBUG
   hardware_uart: UART0
 
+# Your tailnet ACLs decide who reaches these ports. Keep the key and passwords anyway.
 api:
+  encryption:
+    key: !secret api_encryption_key
 
 web_server:
   port: 80
+  auth:
+    username: admin
+    password: !secret web_password
 
 ota:
   platform: esphome
+  password: !secret ota_password
