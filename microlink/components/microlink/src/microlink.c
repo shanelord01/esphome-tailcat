@@ -654,6 +654,10 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     }
 
     ESP_LOGI(TAG, "MicroLink v2 initialized (max_peers=%d)", ml->config.max_peers);
+    /* esphome-tailcat: the filter is one per device and belongs to the newest instance. A new
+     * one starts it empty (closed until its own map arrives), and an older instance torn down
+     * later leaves it alone (ml_filter_claim, ml_filter.h). */
+    ml_filter_claim(ml);
     return ml;
 }
 
@@ -986,7 +990,7 @@ void microlink_destroy(microlink_t *ml) {
     }
 
     microlink_stop(ml);
-    ml_filter_reset();
+    ml_filter_release(ml);   /* esphome-tailcat: never a newer instance's filter */
 
     /* Free anything parked by an earlier teardown that has drained since. */
     ml_reap_orphans();
@@ -1044,7 +1048,9 @@ bool microlink_restart_requested(const microlink_t *ml) {   /* esphome-tailcat *
 }
 
 uint8_t microlink_get_ctrl_nomem_streak(const microlink_t *ml) {   /* esphome-tailcat */
-    return ml ? ml->ctrl_nomem_streak : 0;
+    /* Counted only without PSRAM, as before the rebase: with PSRAM the heap has room to recover. */
+    if (!ml || heap_caps_get_total_size(MALLOC_CAP_SPIRAM) != 0) return 0;
+    return ml->ctrl_nomem_streak;
 }
 
 bool microlink_map_stale(const microlink_t *ml) {   /* esphome-tailcat */

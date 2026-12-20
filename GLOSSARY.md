@@ -17,8 +17,12 @@ The tailnet and Tailcat running on one device at the same time, each working whe
 _Avoid_: dual mode, both mode, hybrid
 
 **Upstream**:
-The esphome-tailscale project by Csontikka, with the microlink client inside it, that this project builds on.
-_Avoid_: base, vendor
+CamM2325/microlink, the Tailscale client library this project builds on and sends fixes back to.
+_Avoid_: base, vendor, Csontikka's fork
+
+**Saved auth key**:
+A tailnet auth key stored on the device at run time, through the auth key entity, rather than in the YAML.
+_Avoid_: NVS key, runtime key
 
 ## Ends
 

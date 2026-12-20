@@ -6,9 +6,6 @@ esp32:
   board: esp32-s3-devkitc-1
   framework:
     type: esp-idf
-    # The vendored microlink needs ESP-IDF 5 (it uses the IDF 5 json component). ESPHome
-    # 2026.12 defaults to ESP-IDF 6.
-    version: 5.5.7
 
 # Pull the tailscale component + all entities from the GitHub package.
 # This is exactly what an end user would do — guarantees the build output

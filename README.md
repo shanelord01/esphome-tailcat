@@ -21,8 +21,9 @@ its own keys and relay.
 
 ## Status
 
-Tested on a Freenove ESP32-S3 (octal PSRAM) with ESPHome 2026.11.3, ESP-IDF 5.5.6 and the
-Tailcat v0.8.0 client on macOS:
+Tested before the move to CamM2325 microlink, on a Freenove ESP32-S3 (octal PSRAM) with ESPHome
+2026.11.3, ESP-IDF 5.5.6 and the Tailcat v0.8.0 client on macOS. The new base is being tested on
+ESP-IDF 6:
 
 | What | Result |
 | --- | --- |
@@ -38,6 +39,7 @@ Tailcat v0.8.0 client on macOS:
 | Direct path from a phone on mobile data (carrier-grade NAT) | Not tested yet |
 | Other ESP32 chips | Not tested yet |
 | Boards without PSRAM | Not supported (Tailcat needs `psram:`) |
+| `login_server` (Headscale or another control server) | Builds and is checked in code, not tested against a real server |
 
 ## Quick start (Tailcat)
 

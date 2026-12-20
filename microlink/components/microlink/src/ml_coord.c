@@ -2499,7 +2499,7 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
 
     /* Parse peers */
     parse_peers_from_map_response(ml, map_json);
-    ml_filter_update_from_map(map_json);
+    ml_filter_update_from_map_owned(ml, map_json);   /* esphome-tailcat */
     ml_wg_mgr_wake(ml);
 
     /* Extract DERPMap if present — parse all regions and nodes */
@@ -2659,7 +2659,7 @@ static int lp_handle_message(microlink_t *ml, const char *json, size_t len) {
          * new gets in) and reconnect, which brings the full filter again. */
         if (memmem(json, len, "\"PacketFilter", 13)) {
             ESP_LOGW(TAG, "It carried a packet filter: filter cleared, reconnecting");
-            ml_filter_reset();
+            ml_filter_reset_owned(ml);   /* esphome-tailcat */
             /* The reset also forgot our own addresses: make the receive path push them again. */
             ml->filter_local_ip = 0;
             ml->filter_local_ip6 = !ml->has_vpn_ip6;
@@ -2691,7 +2691,7 @@ static int lp_handle_message(microlink_t *ml, const char *json, size_t len) {
     }
 
     parse_peers_from_map_response(ml, update_json);
-    ml_filter_update_from_map(update_json);
+    ml_filter_update_from_map_owned(ml, update_json);   /* esphome-tailcat */
     ml_wg_mgr_wake(ml);
 
     /* With streaming_map_fetch, DERPMap updates also arrive on this stream. */
@@ -3012,7 +3012,7 @@ static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
     log_map_health(map_json);
     parse_self_node_from_map(ml, map_json);
     parse_peers_from_map_response(ml, map_json);
-    ml_filter_update_from_map(map_json);
+    ml_filter_update_from_map_owned(ml, map_json);   /* esphome-tailcat */
     ml_wg_mgr_wake(ml);
     parse_derp_map_from_map(ml, map_json);
     cJSON_Delete(map_json);

@@ -142,7 +142,17 @@ void TailscaleComponent::setup() {
       size_t len = 0;
       if (nvs_get_str(nvs, "auth_key", nullptr, &len) == ESP_OK && len > 1) {
         char *buf = new char[len];
-        if (nvs_get_str(nvs, "auth_key", buf, &len) == ESP_OK) {
+        // esphome-tailcat: a saved key is used only when the build has the auth key entity,
+        // the one way to enter it (docs/adr/0006). Otherwise one left by earlier firmware
+        // would join a tailnet this build never asked for.
+        bool can_take_key = false;
+#ifdef USE_TEXT
+        can_take_key = this->auth_key_text_ != nullptr;
+#endif
+        if (!can_take_key) {
+          ESP_LOGW(TAG, "Ignoring an auth key saved on this device by earlier firmware: this build has "
+                        "no auth_key text entity. Erase the device's settings to remove it.");
+        } else if (nvs_get_str(nvs, "auth_key", buf, &len) == ESP_OK) {
           this->runtime_auth_key_ = buf;
           this->auth_key_overridden_ = true;
           nvs_get_i64(nvs, "auth_ts", &this->runtime_auth_key_ts_);

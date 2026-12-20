@@ -90,6 +90,20 @@ void ml_filter_note_outbound(const uint8_t *pkt, size_t len, uint32_t now_ms);
 
 void ml_filter_get_stats(ml_filter_stats_t *out);
 
+/* esphome-tailcat: the filter is one per device and belongs to the newest instance. claim
+ * empties it and makes owner the one whose policy it holds; release empties it only if owner
+ * still holds it. The _owned calls change it only while owner holds it, checked under the
+ * filter's lock, so an instance torn down late never touches a newer one's filter. */
+void ml_filter_claim(const void *owner);
+void ml_filter_release(const void *owner);
+void ml_filter_reset_owned(const void *owner);
+bool ml_filter_owned_by(const void *owner);
+bool ml_filter_update_from_map_owned(const void *owner, const struct cJSON *map_response);
+bool ml_filter_set_local_owned(const void *owner, uint32_t self_ip, const ml_route_t *routes, int n);
+bool ml_filter_set_local6_owned(const void *owner, const uint8_t self6[16], bool exit_node,
+                                const ml_route6_t *routes, int n);
+void ml_filter_note_outbound_owned(const void *owner, const uint8_t *pkt, size_t len, uint32_t now_ms);
+
 #ifdef __cplusplus
 }
 #endif

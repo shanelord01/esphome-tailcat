@@ -90,9 +90,7 @@ jobs:
           s = s.replace("  - source: github://shanelord01/esphome-tailcat\n",
                         f"  - source:\n      type: local\n      path: {ws}/components\n", 1)
           s = s.replace("  # auth_key: !secret tailscale_auth_key", "  auth_key: !secret tailscale_auth_key", 1)
-          # ESP-IDF 6 has no json component, which microlink needs.
-          s = s.replace("    type: esp-idf\n", "    type: esp-idf\n    version: 5.5.7\n", 1)
-          assert "type: local" in s and "version: 5.5.7" in s and "\n  auth_key: !secret" in s
+          assert "type: local" in s and "\n  auth_key: !secret" in s
           open("/tmp/tc/tc.yaml", "w").write(s)
           PY
           cat > /tmp/tc/secrets.yaml << 'EOF'

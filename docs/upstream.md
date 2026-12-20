@@ -1,9 +1,10 @@
 # Where the code comes from, and what changed
 
-This repository is [esphome-tailscale](https://github.com/Csontikka/esphome-tailscale) by
-Csontikka, with this project's Tailcat commits on top (see `docs/adr/0003`). Everything that
-comes from upstream keeps upstream's licence and history. `git log` shows upstream's release this
-is based on, and the commits after it are this project's.
+This project started as [esphome-tailscale](https://github.com/Csontikka/esphome-tailscale) by
+Csontikka. Its upstream is now [microlink](https://github.com/CamM2325/microlink) by Cameron
+Malone (`docs/adr/0005`). Csontikka's ESPHome component under `components/tailscale` stays here as
+this project's own code, under its MIT licence and credit, and is no longer tracked. Everything
+that comes from either keeps its licence.
 
 The bundled libraries live in `microlink/`. That directory is
 [microlink](https://github.com/CamM2325/microlink) by Cameron Malone, taken from its main branch
@@ -61,14 +62,8 @@ whose code was lost in a merge but whose comment stayed still passes, so build a
 
 ## Taking a new upstream release
 
-```sh
-git remote add upstream https://github.com/Csontikka/esphome-tailscale.git   # once
-git fetch upstream --tags
-git rebase --onto <new tag> <old tag> main
-```
-
-For microlink, copy the new CamM2325/microlink tree over `microlink/` in a commit of its own, then
-put the hooks back the same way.
+Copy the new CamM2325/microlink tree over `microlink/` in a commit of its own, then put the
+hooks back on top of it.
 
 Then run `python3 tools/check_hooks.py` and the host tests, and build both examples (see `CONTRIBUTING.md`). A conflict in an upstream
 file usually means upstream changed the code next to a hook: keep upstream's change and put the

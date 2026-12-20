@@ -358,8 +358,13 @@ void ml_filter_init(ml_filter_mode_t mode) {
     s_mode = mode;
 }
 
-void ml_filter_reset(void) {
-    FLT_LOCK();
+/* esphome-tailcat: the instance the filter belongs to (ml_filter_claim). */
+static const void *s_owner;
+/* Inside a locked section: leave it when the caller no longer owns the filter. NULL owner =
+ * unchecked (upstream's own calls and host tests). */
+#define OWNER_GONE(o) ((o) != NULL && s_owner != (o))
+
+static void reset_locked(void) {
     for (int i = 0; i < MAX_SETS; i++) {
         policy_free(s_sets[i].pol);
         memset(&s_sets[i], 0, sizeof(s_sets[i]));
@@ -372,29 +377,77 @@ void ml_filter_reset(void) {
     s_self6_set = false;
     s_exit6 = false;
     s_nlocal_routes6 = 0;
+}
+
+void ml_filter_reset(void) {
+    FLT_LOCK();
+    reset_locked();
     FLT_UNLOCK();
 }
 
+void ml_filter_claim(const void *owner) {   /* esphome-tailcat */
+    FLT_LOCK();
+    reset_locked();
+    s_owner = owner;
+    FLT_UNLOCK();
+}
+
+void ml_filter_release(const void *owner) {   /* esphome-tailcat */
+    FLT_LOCK();
+    if (owner != NULL && s_owner == owner) {
+        reset_locked();
+        s_owner = NULL;
+    }
+    FLT_UNLOCK();
+}
+
+void ml_filter_reset_owned(const void *owner) {   /* esphome-tailcat */
+    FLT_LOCK();
+    if (!OWNER_GONE(owner)) reset_locked();
+    FLT_UNLOCK();
+}
+
+bool ml_filter_owned_by(const void *owner) {   /* esphome-tailcat */
+    FLT_LOCK();
+    bool mine = owner != NULL && s_owner == owner;
+    FLT_UNLOCK();
+    return mine;
+}
+
 void ml_filter_set_local6(const uint8_t self6[16], bool exit_node, const ml_route6_t *routes, int n) {
+    ml_filter_set_local6_owned(NULL, self6, exit_node, routes, n);
+}
+
+bool ml_filter_set_local6_owned(const void *owner, const uint8_t self6[16], bool exit_node,
+                                const ml_route6_t *routes, int n) {   /* esphome-tailcat */
     if (n < 0 || !routes || !self6) n = 0;
     if (n > ML_MAX_ROUTES) n = ML_MAX_ROUTES;
     FLT_LOCK();
+    if (OWNER_GONE(owner)) { FLT_UNLOCK(); return false; }
     s_self6_set = self6 != NULL;
     if (self6) memcpy(s_self6, self6, 16);
     s_exit6 = self6 != NULL && exit_node;
     if (n) memcpy(s_local_routes6, routes, (size_t)n * sizeof(ml_route6_t));
     s_nlocal_routes6 = n;
     FLT_UNLOCK();
+    return true;
 }
 
 void ml_filter_set_local(uint32_t self_ip, const ml_route_t *routes, int n) {
+    ml_filter_set_local_owned(NULL, self_ip, routes, n);
+}
+
+bool ml_filter_set_local_owned(const void *owner, uint32_t self_ip, const ml_route_t *routes,
+                               int n) {   /* esphome-tailcat */
     if (n < 0 || !routes) n = 0;
     if (n > ML_MAX_ROUTES) n = ML_MAX_ROUTES;
     FLT_LOCK();
+    if (OWNER_GONE(owner)) { FLT_UNLOCK(); return false; }
     s_self_ip = self_ip;
     if (n) memcpy(s_local_routes, routes, (size_t)n * sizeof(ml_route_t));
     s_nlocal_routes = n;
     FLT_UNLOCK();
+    return true;
 }
 
 /* Parse one rule set. One that cannot be used (malformed, over
@@ -413,6 +466,13 @@ static policy_t *policy_parse_or_deny(const cJSON *rules, const char *name) {
 }
 
 bool ml_filter_update_from_map(const cJSON *map) {
+    return ml_filter_update_from_map_owned(NULL, map);
+}
+
+/* esphome-tailcat: as ml_filter_update_from_map, but every change is made only while owner
+ * still owns the filter, checked under the lock, so an instance being torn down cannot write
+ * its policy into a newer instance's filter. */
+bool ml_filter_update_from_map_owned(const void *owner, const cJSON *map) {
     if (!map || s_mode == ML_FILTER_MODE_OFF) return false;
     const cJSON *single = cJSON_GetObjectItemCaseSensitive(map, "PacketFilter");
     const cJSON *multi = cJSON_GetObjectItemCaseSensitive(map, "PacketFilters");
@@ -423,6 +483,7 @@ bool ml_filter_update_from_map(const cJSON *map) {
          * before the other keys of this update are applied. */
         if (cJSON_GetObjectItemCaseSensitive(multi, "*")) {
             FLT_LOCK();
+            if (OWNER_GONE(owner)) { FLT_UNLOCK(); return changed; }
             for (int i = 0; i < MAX_SETS; i++) {
                 policy_free(s_sets[i].pol);
                 memset(&s_sets[i], 0, sizeof(s_sets[i]));
@@ -435,18 +496,27 @@ bool ml_filter_update_from_map(const cJSON *map) {
         cJSON_ArrayForEach(e, multi) {
             if (!e->string || strcmp(e->string, "*") == 0) continue;
             if (cJSON_IsNull(e)) {
-                FLT_LOCK(); set_replace_locked(e->string, NULL); FLT_UNLOCK();
+                FLT_LOCK();
+                if (OWNER_GONE(owner)) { FLT_UNLOCK(); return changed; }
+                set_replace_locked(e->string, NULL);
+                FLT_UNLOCK();
                 changed = true;
                 continue;
             }
             policy_t *pol = policy_parse_or_deny(e, e->string);
-            FLT_LOCK(); set_replace_locked(e->string, pol); s_configured = true; FLT_UNLOCK();
+            FLT_LOCK();
+            if (OWNER_GONE(owner)) { FLT_UNLOCK(); policy_free(pol); return changed; }
+            set_replace_locked(e->string, pol); s_configured = true;
+            FLT_UNLOCK();
             changed = true;
         }
     } else if (cJSON_IsArray(single)) {
         /* JSON null or absent: unchanged. */
         policy_t *pol = policy_parse_or_deny(single, "base");
-        FLT_LOCK(); set_replace_locked("base", pol); s_configured = true; FLT_UNLOCK();
+        FLT_LOCK();
+        if (OWNER_GONE(owner)) { FLT_UNLOCK(); policy_free(pol); return changed; }
+        set_replace_locked("base", pol); s_configured = true;
+        FLT_UNLOCK();
         changed = true;
     }
     if (changed) {
@@ -544,6 +614,11 @@ static inline uint32_t rd32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | 
 static inline uint16_t rd16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
 
 void ml_filter_note_outbound(const uint8_t *pkt, size_t len, uint32_t now) {
+    ml_filter_note_outbound_owned(NULL, pkt, len, now);
+}
+
+void ml_filter_note_outbound_owned(const void *owner, const uint8_t *pkt, size_t len,
+                                   uint32_t now) {   /* esphome-tailcat */
     if (s_mode == ML_FILTER_MODE_OFF || !pkt || len < 20 || (pkt[0] >> 4) != 4) return;
     size_t ihl = (size_t)(pkt[0] & 0x0F) * 4;
     if (pkt[9] != PROTO_UDP || ihl < 20 || len < ihl + 4) return;
@@ -551,6 +626,7 @@ void ml_filter_note_outbound(const uint8_t *pkt, size_t len, uint32_t now) {
     uint32_t local = rd32(pkt + 12), peer = rd32(pkt + 16);
     uint16_t local_port = rd16(pkt + ihl), peer_port = rd16(pkt + ihl + 2);
     FLT_LOCK();
+    if (OWNER_GONE(owner)) { FLT_UNLOCK(); return; }
     flow_t *slot = NULL, *oldest = &s_flows[0];
     for (int i = 0; i < FLOW_SLOTS; i++) {
         flow_t *f = &s_flows[i];

@@ -576,14 +576,15 @@ static bool wg_filter_rx_cb(void *ctx, const uint8_t *pkt, size_t len) {
     microlink_t *ml = (microlink_t *)ctx;
     uint32_t self = ml->vpn_ip;
     bool v6 = ml->has_vpn_ip6;
+    if (!ml_filter_owned_by(ml)) return false;   /* esphome-tailcat: an older instance's packet */
     if (self != ml->filter_local_ip || v6 != ml->filter_local_ip6) {
-        ml_filter_set_local(self, ml->routes, ml->route_count);
+        ml_filter_set_local_owned(ml, self, ml->routes, ml->route_count);
 #ifdef CONFIG_ML_ROUTER_IPV6
         /* IPv6 is only set up on the WG netif when we forward it */
         if (v6fwd_active(ml)) {
-            ml_filter_set_local6(ml->vpn_ip6, exit_node(ml), ml->routes6, ml->route6_count);
+            ml_filter_set_local6_owned(ml, ml->vpn_ip6, exit_node(ml), ml->routes6, ml->route6_count);
         } else {
-            ml_filter_set_local6(NULL, false, NULL, 0);
+            ml_filter_set_local6_owned(ml, NULL, false, NULL, 0);
         }
 #endif
         ml->filter_local_ip = self;
@@ -593,8 +594,7 @@ static bool wg_filter_rx_cb(void *ctx, const uint8_t *pkt, size_t len) {
 }
 
 static void wg_filter_tx_cb(void *ctx, const uint8_t *pkt, size_t len) {
-    (void)ctx;
-    ml_filter_note_outbound(pkt, len, (uint32_t)ml_get_time_ms());
+    ml_filter_note_outbound_owned(ctx, pkt, len, (uint32_t)ml_get_time_ms());   /* esphome-tailcat */
 }
 
 static esp_err_t wg_init_interface(microlink_t *ml) {
