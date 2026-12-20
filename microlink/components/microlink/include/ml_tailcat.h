@@ -1,6 +1,6 @@
 /*
  * esphome-tailcat: Tailcat state (src/ml_tailcat.c). Only ml_tailcat.c and the hooks in
- * ml_wg_mgr.c include this.
+ * ml_wg_mgr.c and microlink.c include this.
  */
 #pragma once
 
@@ -50,9 +50,7 @@ struct ml_tailcat {
     ml_relay_t relay;
     QueueHandle_t tx_queue;
     EventGroupHandle_t events;
-    TaskHandle_t tx_task;
-    TaskHandle_t rx_task;
-    bool started;
+    int wake_fd;                        /* the relay task's eventfd (-1 = none yet) */
     char conn_host[ML_TC_HOST_MAX];     /* relay writer task only: host of the current dial */
 
     /* Map task (short-lived, at most one): fetch the map, check or pick the region. */

@@ -17,6 +17,7 @@
 
 #include "microlink.h"
 #include "ml_config_httpd.h"
+#include "ml_routes.h"
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -24,14 +25,18 @@
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "mbedtls/ssl.h"
+/* mbedTLS 4 (ESP-IDF 6) draws TLS randomness from PSA (ESP-IDF calls
+ * psa_crypto_init() at startup), removed mbedtls_ssl_conf_rng() and made the
+ * entropy and CTR-DRBG modules private. mbedTLS 3 (ESP-IDF 5) still needs an
+ * explicit CTR-DRBG as the TLS RNG. */
+#if MBEDTLS_VERSION_MAJOR < 4
+#define ML_TLS_LEGACY_RNG 1
 #include "mbedtls/entropy.h"
 #include "mbedtls/ctr_drbg.h"
+#else
+#define ML_TLS_LEGACY_RNG 0
+#endif
 #include "esp_heap_caps.h"
-#include "lwip/err.h"
-/* Forward-declare esp_tls_t so we can hold a pointer without pulling in
- * the full esp_tls.h header (esp-tls REQUIRES added in CMakeLists). */
-struct esp_tls;
-typedef struct esp_tls esp_tls_t;
 
 #ifdef CONFIG_ML_ZERO_COPY_WG
 #include "lwip/udp.h"
@@ -47,86 +52,55 @@ extern "C" {
  * Constants
  * ========================================================================== */
 
-/* Task configuration.
- * Stack sizes right-sized 2026-05-26 from measured high-water marks to free
- * internal DRAM (FreeRTOS stacks are internal-only). Observed peak usage:
- * net_io ~3.0K, derp_tx ~3.7K, coord ~8.3K (TLS + a 4K on-stack recv_buf),
- * wg_mgr ~4.3K. Trimmed only the clearly-oversized ones, keeping a generous
- * margin over the observed peak (TLS handshakes can spike). coord/wg_mgr
- * left as-is — they run closer to their ceiling. */
-/* #48: single-core chips (ESP32-C3/C6, ...) have no core 1; pinning a task
- * there asserts in xTaskCreatePinnedToCore at boot. ML_CORE(n) folds the
- * second core onto core 0 when the build is unicore, and is the identity on
- * dual-core chips. */
-#if CONFIG_FREERTOS_UNICORE || (defined(portNUM_PROCESSORS) && portNUM_PROCESSORS == 1)
-#define ML_CORE(n) 0
+/* Task configuration */
+/* Tasks that prefer the second core fall back to Core 0 on single-core
+ * targets (ESP32-C3/C6/H2, or CONFIG_FREERTOS_UNICORE); pinning to Core 1
+ * there fails an assert in xTaskCreatePinnedToCore. */
+#ifdef CONFIG_FREERTOS_UNICORE
+#define ML_TASK_APP_CORE        0
 #else
-#define ML_CORE(n) (n)
+#define ML_TASK_APP_CORE        1
 #endif
 
-/* Single-core chips: every microlink task outranks ESPHome's loopTask
- * (priority 1), so seconds of CPU work in one of them starve it, and the
- * task watchdog (5 s) resets the chip — on the first boot after an OTA that
- * rolls the update back. Measured on an ESP32-C3 with 16 peers: the DERP TLS
- * handshake takes ~3.9 s of CPU right after ~1.5 s of WireGuard peer setup
- * (X25519 per peer), and loopTask got 0 % for 5.0 s.
- *   ml_cpu_heavy_begin()/end(): run a long computation at loopTask's
- *     priority, so the scheduler time-slices the two instead of starving
- *     loopTask. Do not hold a mutex across it (priority inheritance would
- *     undo it).
- * No-ops on dual-core chips, where loopTask has its own core. */
-#if CONFIG_FREERTOS_UNICORE || (defined(portNUM_PROCESSORS) && portNUM_PROCESSORS == 1)
-#define ML_CPU_HEAVY_PRIO 1  /* ESPHome loopTask priority */
-static inline UBaseType_t ml_cpu_heavy_begin(void) {
-    UBaseType_t prio = uxTaskPriorityGet(NULL);
-    if (prio > ML_CPU_HEAVY_PRIO) vTaskPrioritySet(NULL, ML_CPU_HEAVY_PRIO);
-    return prio;
-}
-static inline void ml_cpu_heavy_end(UBaseType_t prio) {
-    if (prio != uxTaskPriorityGet(NULL)) vTaskPrioritySet(NULL, prio);
-}
-#else
-static inline UBaseType_t ml_cpu_heavy_begin(void) { return 0; }
-static inline void ml_cpu_heavy_end(UBaseType_t prio) { (void)prio; }
-#endif
-
-/* Tunnel MTU. Tailscale's tunnel interface is 1280 bytes on every platform
- * (the IPv6 minimum), and every peer sizes its TCP segments and its path-MTU
- * assumptions for that. wireguard_lwip defaults the netif to WireGuard's
- * generic 1420, which made this node advertise MSS 1380 in its SYN/SYN-ACK:
- * a peer that trusts it (anything behind a subnet router or NAT, where the
- * sender's own link is 1500) builds 1420-byte packets that do not fit the
- * tunnel and must be shrunk by ICMP path-MTU discovery, or are dropped where
- * ICMP is filtered. lwip derives the MSS it advertises from netif->mtu, so
- * setting the netif to 1280 makes both sides agree on 1240. */
-#define ML_WG_MTU 1280
-
-#define ML_TASK_NET_IO_STACK    (6 * 1024)   /* was 8K; ~3K peak observed */
+#define ML_TASK_NET_IO_STACK    (8 * 1024)
 #define ML_TASK_NET_IO_PRIO     7
 #define ML_TASK_NET_IO_CORE     0
 
-#define ML_TASK_DERP_TX_STACK   (10 * 1024)  /* was 14K; ~3.7K peak observed */
+#define ML_TASK_DERP_TX_STACK   (14 * 1024)
 #define ML_TASK_DERP_TX_PRIO    5
 #define ML_TASK_DERP_TX_CORE    0
 
 #define ML_TASK_COORD_STACK     (12 * 1024)
 #define ML_TASK_COORD_PRIO      5
-#define ML_TASK_COORD_CORE      ML_CORE(1)
+#define ML_TASK_COORD_CORE      ML_TASK_APP_CORE
 
 #define ML_TASK_WG_MGR_STACK    (8 * 1024)
 #define ML_TASK_WG_MGR_PRIO     7
-#define ML_TASK_WG_MGR_CORE     ML_CORE(1)
+#define ML_TASK_WG_MGR_CORE     ML_TASK_APP_CORE
+
+// Was a bare `configMAX_PRIORITIES - 2` literal at the ml_udp.c call
+// site - numerically identical to ESP-IDF's own ESP_TASK_BT_CONTROLLER_PRIO
+// (esp_task.h), the reserved priority tier for the Bluetooth radio
+// controller's hard-real-time servicing task. There's no radio-timing
+// requirement for draining a 4-deep UDP receive queue into a callback;
+// this priority just needs to beat this project's other MicroLink tasks
+// reliably, matching the ML_TASK_WG_MGR tier rather than colliding with
+// a reserved system-level slot that can starve everything below it
+// (ml_coord's control-plane connection included) for as long as the
+// receive callback runs. Kconfig ML_UDP_RX_TASK_PRIO (default 7, the
+// ML_TASK_WG_MGR tier) lets an application with a heavy receive callback
+// drop it below MicroLink's own tasks.
+#define ML_TASK_UDP_RX_PRIO     CONFIG_ML_UDP_RX_TASK_PRIO
 
 /* Queue depths */
-/* TX 16->64 (2026-05-27): absorb speedtest bursts so packets queue instead of
- * being dropped at enqueue; relay buffers are SPIRAM-backed (ml_psram_malloc),
- * the queue control struct itself is ~64×48B internal (negligible). */
-#define ML_DERP_TX_QUEUE_DEPTH  64
-#define ML_DISCO_RX_QUEUE_DEPTH 8
-/* WG RX 8->32 (2026-05-27): download-direction frames arrive in bursts via DERP;
- * depth 8 overflowed and silently dropped → TCP loss → exit-node throughput
- * collapse. ml_rx_packet_t is small (ptr+len+meta); 32 is ~1KB internal. */
-#define ML_WG_RX_QUEUE_DEPTH    32
+#define ML_DERP_TX_QUEUE_DEPTH  16
+#define ML_DISCO_RX_QUEUE_DEPTH 16
+/* Deep enough to hold a TCP window's worth of packets while the manager task
+ * is busy with a handshake or a DISCO probe round. The enqueue in
+ * ml_net_io.c is non-blocking, so an overflow here is a silent drop; at 8 a
+ * bulk transfer lost enough packets to collapse TCP. Each slot holds a
+ * pointer and a few fields, not the packet. */
+#define ML_WG_RX_QUEUE_DEPTH    64
 #define ML_STUN_RX_QUEUE_DEPTH  4
 #define ML_COORD_CMD_QUEUE_DEPTH 4
 #define ML_PEER_UPDATE_QUEUE_DEPTH 400
@@ -137,50 +111,37 @@ static inline void ml_cpu_heavy_end(UBaseType_t prio) { (void)prio; }
 #define ML_MAX_PACKET_SIZE      1500
 #define ML_DERP_MAX_FRAME       (ML_MAX_PACKET_SIZE + 64)
 
-/* DERP */
-/* 2026-05-28: tried region 26 (Nuremberg, = tailscale-105's home DERP) to kill
- * the Frankfurt->Nuremberg mesh hop — but it BROKE the tailscale-105 session
- * (no WG handshake completed, both runtime-config and code-level). Frankfurt(4)
- * works (the mesh relays fine, ~0.3 Mbit). Reverted. The real fix needs proper
- * netcheck + per-peer home-region relaying, not a single hard-coded region. */
-#define ML_DERP_REGION          4       /* Frankfurt (fra) - closer to EU + matches typical peer home DERP */
-#define ML_DERP_HOST            "derp4.tailscale.com"
+/* DERP - preferred region is Kconfig-driven (default 9/Dallas) rather than
+ * hardcoded, so a deployment relying on DERP-relayed traffic (e.g. a peer
+ * behind CGNAT with no direct path) elsewhere in the world doesn't pay
+ * needless latency relaying through Dallas - see ML_DERP_REGION's Kconfig
+ * help text. ML_DERP_HOST/_PORT stay hardcoded: they're only a bootstrap
+ * fallback used before the first DERPMap arrives (ml_derp.c's ml_derp_connect
+ * uses the real per-region host from the parsed DERPMap once available). */
+#define ML_DERP_REGION_DEFAULT  CONFIG_ML_DERP_REGION
+/* esphome-tailcat: config.preferred_derp_region when set, else the region the netcheck
+ * override picked, else the Kconfig default. Needs a microlink_t *ml in scope. */
+#define ML_DERP_REGION          (ml->config.preferred_derp_region ? ml->config.preferred_derp_region \
+                                 : ml->netcheck_region ? ml->netcheck_region : ML_DERP_REGION_DEFAULT)
+#define ML_DERP_HOST            "derp9e.tailscale.com"
 #define ML_DERP_PORT            443
 
 /* Tailscale control plane */
+#ifdef CONFIG_ML_CTRL_HOST
+#define ML_CTRL_HOST            CONFIG_ML_CTRL_HOST
+#else
 #define ML_CTRL_HOST            "controlplane.tailscale.com"
+#endif
 #define ML_CTRL_PORT            443
 #define ML_CTRL_PROTOCOL_VER    131
-
-/* Hostinfo.IPNVersion is supplied per-device via microlink_config_t.ipn_version
- * (the ESPHome `ipn_version:` option). Empty/NULL => the field is omitted, so the
- * admin console shows no client version. tailscale parses it as version.Long()
- * ("x.y.z-t<hash>-g<hash>", version/version.go:73-82); a string missing the hash
- * suffix is silently not displayed. Left unset it can trip "Device is too old" and
- * block device operations - see README (Troubleshooting). */
 
 /* DISCO timing (from tailscaled - MUST match for correct behavior) */
 #define ML_DISCO_PING_INTERVAL_MS       5000
 #define ML_DISCO_HEARTBEAT_MS           3000
-/* Bumped 15000 → 60000 (2026-05-24): under sustained AP+STA radio contention
- * (phone speedtest etc.), DISCO PINGs starve before the encrypted data path
- * does. 15 s of PING silence was enough to falsely trigger "direct path
- * expired → revert to DERP" on every active peer simultaneously, which
- * zeroed working endpoints and crashed throughput. 60 s gives 20 PINGs worth
- * of trust before we even consider falling back, and the smart-fallback
- * gate in disco_periodic_probes adds a second check on peer->last_rx. */
-#define ML_DISCO_TRUST_DURATION_MS      60000
+#define ML_DISCO_TRUST_DURATION_MS      15000
 #define ML_DISCO_PING_TIMEOUT_MS        5000
 #define ML_DISCO_UPGRADE_INTERVAL_MS    15000
 #define ML_DISCO_SESSION_ACTIVE_MS      45000
-/* Per-peer DISCO backoff (esphome-tailscale#46, direction 3). The reference
- * client heartbeats a peer only while it has traffic for it
- * (sessionActiveTimeout) and never answers a CallMeMaybe with one of its own.
- * microlink used to heartbeat every peer with a direct path every 3 s for
- * ever and to echo every CallMeMaybe, so two microlink nodes that never
- * completed a WireGuard session kept each other busy indefinitely. */
-#define ML_DISCO_CMM_BURST_FLOOR_MS     2500    /* min spacing of CallMeMaybe-triggered ping bursts, per peer */
-#define ML_DISCO_BEST_STICKY_MS         6500    /* keep best_ip/port while it answered this recently (trustUDPAddrDuration) */
 
 /* STUN servers (Tailscale primary, Google fallback) */
 #define ML_STUN_PRIMARY_HOST    "derp9.tailscale.com"
@@ -199,23 +160,14 @@ static inline void ml_cpu_heavy_end(UBaseType_t prio) { (void)prio; }
 #define ML_CTRL_WATCHDOG_MS             120000
 #define ML_CTRL_BACKOFF_MAX_MS          30000
 #define ML_CTRL_KEEPALIVE_MS            60000
-/* Stream-liveness watchdog: the mapSession sends a KeepAlive MapResponse
- * roughly every minute (we request KeepAlive=true), so this allows ~5
- * consecutive misses before declaring the session dead. Deliberately much
- * longer than ML_CTRL_WATCHDOG_MS — that one guards the whole transport,
- * this one guards the map stream specifically (#32). */
-#define ML_CTRL_STREAM_STALE_MS         300000
-
-/* DERP relay liveness (#33). The 3-attempt connect bursts are only re-armed
- * by a coord (re)connect or an incoming DERPMap — neither fires while coord
- * sits in COORD_LONG_POLL, so the writer task must own its own recovery:
- * retry forever on exponential backoff, and treat RX silence on a
- * "connected" socket as a dead link (DERP servers keepalive every ~15-60s). */
-#define ML_DERP_RETRY_MIN_MS            5000
-#define ML_DERP_RETRY_MAX_MS            60000
-#define ML_DERP_STALE_MS                90000
 
 /* Large tailnet buffer sizes (PSRAM-allocated, configurable via menuconfig) */
+/* Hostinfo.OS reported to the control plane. Kept as "linux": changing it
+ * makes Tailscale flag every upgraded device with "node OS changed since last
+ * connection, was node state copied between devices?", and unknown OS values
+ * may be treated differently by the control plane. OSVersion says ESP-IDF. */
+#define ML_HOSTINFO_OS          "linux"
+
 #define ML_H2_BUFFER_SIZE       (CONFIG_ML_H2_BUFFER_SIZE_KB * 1024)
 #define ML_JSON_BUFFER_SIZE     (CONFIG_ML_JSON_BUFFER_SIZE_KB * 1024)
 
@@ -259,6 +211,8 @@ typedef struct {
 /* Zero-copy state embedded in microlink_s */
 typedef struct {
     struct udp_pcb *pcb;            /* Raw UDP PCB (replaces disco_sock4) */
+    struct udp_pcb *stale_pcb;      /* PCB a failed deinit left registered: never
+                                     * used again, removal retried by the next deinit */
     uint16_t local_port;            /* Bound port */
 
     /* DISCO RX ring buffer (lock-free SPSC) */
@@ -287,6 +241,31 @@ typedef struct {
 #define ML_EVT_SHUTDOWN_REQUEST     BIT6
 #define ML_EVT_DERP_RECONNECT       BIT7
 #define ML_EVT_DERP_CONNECT_REQ     BIT8
+
+/* ============================================================================
+ * Worker Task Liveness
+ *
+ * One bit per task created by microlink_start(). The bit is set before the
+ * task is created and cleared by the task itself, as its very last access to
+ * the context, via ml_task_exit(). microlink_stop() waits for the mask to
+ * reach zero; a zero mask is the proof that nothing can touch ml, its queues
+ * or its event group again, and is what microlink_destroy() gates the free on.
+ *
+ * Kept in a plain atomic word rather than in ml->events: clearing a bit in an
+ * event group runs inside that event group's lock, so the stopping task could
+ * delete the group while the exiting task is still releasing it.
+ * ========================================================================== */
+
+#define ML_TASK_BIT_NET_IO          (1u << 0)
+#define ML_TASK_BIT_DERP_TX         (1u << 1)
+#define ML_TASK_BIT_COORD           (1u << 2)
+#define ML_TASK_BIT_WG_MGR          (1u << 3)
+#define ML_TASK_BIT_ALL             (ML_TASK_BIT_NET_IO | ML_TASK_BIT_DERP_TX | \
+                                     ML_TASK_BIT_COORD  | ML_TASK_BIT_WG_MGR)
+/* esphome-tailcat: Tailcat's relay I/O task and its short-lived map task
+ * (src/ml_tailcat*.c). Not in ML_TASK_BIT_ALL; microlink_stop() waits for them too. */
+#define ML_TASK_BIT_TC_RELAY        (1u << 4)
+#define ML_TASK_BIT_TC_MAP          (1u << 5)
 
 /* ============================================================================
  * Queue Message Types
@@ -319,15 +298,26 @@ typedef enum {
     ML_CMD_FORCE_RECONNECT,     /* Force reconnection (after DERP failure, etc.) */
 } ml_coord_cmd_t;
 
-/* Peer update (from coord to wg_mgr) */
+/* Peer update (from coord to wg_mgr), or a request from an application-facing
+ * API (ml_udp.c) that needs the peer table: posting it here runs it on the
+ * wg_mgr task, which owns peers[], instead of on the caller's task. */
 typedef struct {
     enum {
         ML_PEER_ADD,
         ML_PEER_REMOVE,
         ML_PEER_UPDATE_ENDPOINT,
+        ML_PEER_SYNC_DONE,      /* end of a full peer list: drop peers not in it */
+        ML_PEER_REQ_HANDSHAKE,  /* trigger WG handshake + CallMeMaybe to vpn_ip */
+        ML_PEER_REQ_CMM_ALL,    /* paced CallMeMaybe to every active peer */
     } action;
+    int64_t node_id;            /* tailcfg NodeID (0 = unknown) */
     uint8_t kind;               /* esphome-tailcat: ML_PEER_KIND_*, 0 (tailnet) from coord */
+    uint32_t netmap_gen;        /* full-netmap generation (0 = delta update) */
+    bool key_valid;             /* public_key present (patches may omit it) */
+    bool disco_valid;           /* disco_key present (patches may omit it) */
     uint32_t vpn_ip;
+    uint8_t vpn_ip6[16];        /* tailnet IPv6 address, if has_ip6 */
+    bool has_ip6;
     uint8_t public_key[32];
     uint8_t disco_key[32];
     char hostname[64];
@@ -339,21 +329,8 @@ typedef struct {
         bool is_ipv6;
     } endpoints[ML_MAX_ENDPOINTS];
     int endpoint_count;
-    bool is_exit_node;          /* Peer advertises 0.0.0.0/0 in AllowedIPs */
-    /* Subnet routes advertised by the peer (non-CGNAT, non-0.0.0.0/0). */
-    microlink_route_t subnet_routes[MICROLINK_MAX_PEER_ROUTES];
-    uint8_t subnet_route_count;
-    /* Tailscale netmap Node.Online tri-state. has_online=false means the
-     * MapResponse did not include this field and the current value should be
-     * preserved. has_online=true → online holds the authoritative value from
-     * the control plane (true = peer is connected to tailnet, false = offline). */
-    bool has_online;
-    bool online;
-    /* Tailscale NodeID — int64 in the wire format. Stored so PeersChangedPatch
-     * deltas (which carry only NodeID, not Key) can be matched back to the
-     * peer slot. has_node_id distinguishes "not parsed" from "parsed as 0". */
-    bool has_node_id;
-    uint64_t node_id;
+    bool online;                /* Node.Online from MapResponse */
+    bool online_valid;          /* false when a patch omitted Online */
 } ml_peer_update_t;
 
 /* ============================================================================
@@ -362,18 +339,35 @@ typedef struct {
 
 typedef struct {
     /* Identity */
+    int64_t node_id;            /* tailcfg NodeID (0 = not yet known, e.g. NVS cache) */
     uint8_t kind;               /* esphome-tailcat: ML_PEER_KIND_*, set before active */
+    uint32_t netmap_gen;        /* last full-netmap generation that listed this peer */
     uint32_t vpn_ip;
+    uint8_t vpn_ip6[16];        /* tailnet IPv6 address, if has_ip6 */
+    bool has_ip6;
+    bool ip6_installed;         /* its /128 is an allowed IP of the WG peer */
     uint8_t public_key[32];
     uint8_t disco_key[32];
     char hostname[64];
-    bool active;
+    bool active;                /* occupies a slot in this table */
+    bool online;                /* control plane last reported it reachable */
 
-    /* Endpoints */
+    /* Endpoints - the per-address ping-tracking equivalent of real
+     * Tailscale's endpointState map (endpoint.go). last_ping_ms mirrors
+     * that struct's lastPing field: 0 means "never pinged", otherwise
+     * checked against ML_DISCO_PING_INTERVAL_MS before sending another
+     * probe to this specific address, unless a caller forces a fresh
+     * round (see disco_ping_round() in ml_wg_mgr.c). Without this, every
+     * trigger (including a received CallMeMaybe) pinged every known
+     * endpoint completely unconditionally, with no per-address memory of
+     * a probe already in flight - real Tailscale's handleCallMeMaybe()
+     * reuses/updates this same per-endpoint state rather than registering
+     * independent anonymous probes per endpoint per call. */
     struct {
         uint32_t ip;
         uint16_t port;
         bool is_ipv6;
+        uint64_t last_ping_ms;
     } endpoints[ML_MAX_ENDPOINTS];
     int endpoint_count;
     uint16_t derp_region;
@@ -384,71 +378,27 @@ typedef struct {
     uint64_t trust_until_ms;        /* Direct path trusted until */
     uint64_t last_send_ms;          /* Last data sent to this peer */
     uint64_t last_upgrade_ms;       /* Last path upgrade attempt */
-    uint64_t last_cmm_rx_ms;        /* Last CallMeMaybe-triggered ping burst (floor) */
-    uint64_t best_last_pong_ms;     /* Last direct PONG that came from best_ip:best_port itself */
-
-    /* DISCO shared secret with this peer (NaCl box beforenm of our disco
-     * private key and the peer's disco key), derived once and reused for
-     * every DISCO packet in both directions -- reference client:
-     * discoInfo.sharedKey. It used to be recomputed per packet: one X25519,
-     * ~16 ms on an ESP32-S3, which is what made every DISCO packet and every
-     * manager tick with two heartbeats in it expensive. disco_shared_for[]
-     * remembers the disco key it was derived from, so a rotation arriving by
-     * any netmap path re-derives it on next use. */
-    uint8_t disco_shared[32];
-    uint8_t disco_shared_for[32];
-    bool disco_shared_valid;
 
     /* Best direct path */
     uint32_t best_ip;
     uint16_t best_port;
     bool has_direct_path;
+    uint32_t best_rtt_ms;           /* RTT of the last pong on best_ip:best_port */
+    uint64_t best_pong_ms;          /* when best_ip:best_port last answered */
+    uint64_t last_full_ping_ms;     /* last round that pinged every endpoint */
 
     /* WireGuard peer index in wireguard-lwip */
     int wg_peer_index;
 
-    /* On-demand handshake retry timestamp. When a direct DISCO PONG arrives
-     * for a peer without an active WG session, we fire a one-shot handshake
-     * init. The original implementation set a single boolean and never tried
-     * again — a lost or unanswered init left the session forever down.
-     * Now: record ml_get_time_ms() of the last attempt and re-fire after
-     * INITIAL_HANDSHAKE_RETRY_MS so dropped initiations get a second chance. */
-    uint64_t last_init_handshake_ms;
-
-    /* DERP-only fallback (Phase 1.5g): for peers where direct UDP is impossible
-     * (e.g. both ends behind the same NAT with no hairpin, or VLAN-isolated). */
-    uint64_t peer_added_ms;        /* When this peer entered our state */
-    bool derp_fallback_active;     /* Endpoint forced to DERP via update_endpoint(0) */
-    uint64_t last_derp_attempt_ms; /* Last wireguardif_connect_derp() retry, for periodic re-fire */
-
-    /* Exit-node advertisement (Phase 1.5e): true if this peer carries
-     * 0.0.0.0/0 in AllowedIPs (i.e. tailscale up --advertise-exit-node). */
-    bool is_exit_node;
-
-    /* Subnet routes the peer advertises (non-CGNAT, non-default-route).
-     * Parsed from AllowedIPs in the netmap and used by the project-side
-     * route hook to direct matching destinations into the tunnel. */
-    microlink_route_t subnet_routes[MICROLINK_MAX_PEER_ROUTES];
-    uint8_t subnet_route_count;
-
-    /* Tailnet liveness from the control plane's Node.Online flag (the same
-     * signal the official Tailscale UI uses). Defaults to true on peer
-     * insertion until the first MapResponse field clears it. */
-    bool online;
-
-    /* Tailscale NodeID — primary key for PeersChangedPatch deltas, which
-     * normally carry only NodeID (Key is only sent on key rotation). 0 means
-     * we have not seen an ID for this peer yet. */
-    uint64_t node_id;
+    /* last time a direct DISCO pong kicked a WG
+     * handshake for a peer without a session (rate limit, see
+     * process_disco_pong). */
+    uint64_t last_hs_kick_ms;
 } ml_peer_t;
 
 /* ============================================================================
  * DERP Map Types (parsed from MapResponse, used by coord + STUN)
  * ========================================================================== */
-
-/* Largest HTTP/2 frame we will attempt to reassemble. The wire field is 24-bit
- * (16 MB); anything beyond what fits in one read buffer can never complete. */
-#define ML_H2_MAX_FRAME_LEN     32768
 
 #define ML_MAX_DERP_REGIONS     32
 #define ML_MAX_DERP_NODES       4
@@ -465,7 +415,6 @@ typedef struct {
 typedef struct {
     uint16_t region_id;
     char code[8];           /* e.g. "dfw", "nyc", "sfo" */
-    char name[24];          /* e.g. "Frankfurt", "New York" — from DERPMap RegionName */
     ml_derp_node_t nodes[ML_MAX_DERP_NODES];
     uint8_t node_count;
     bool avoid;             /* true if region should be avoided */
@@ -498,37 +447,74 @@ typedef struct {
     int sockfd;                     /* Raw TCP socket */
     mbedtls_ssl_context ssl;        /* TLS context (owned exclusively by DERP I/O task) */
     mbedtls_ssl_config ssl_conf;
+#if ML_TLS_LEGACY_RNG
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context ctr_drbg;
+#endif
     bool connected;
-    volatile bool rx_parked;        /* reader sets true when NOT touching the ssl context */
     uint64_t last_recv_ms;          /* For keepalive watchdog */
-    /* TLS session saved from the last successful connect so that the next
-     * one can be resumed (session ticket) instead of a full handshake.
-     * Survives the per-connect free/init of the contexts above; freed in
-     * ml_derp_free_saved_session(). */
-    mbedtls_ssl_session saved_session;
-    bool have_saved_session;
 } ml_derp_conn_t;
 
 /* esphome-tailcat: one DERP relay connection, so ml_derp.c can serve two: the tailnet's
- * (ml->derp_relay, on ml->derp, ml->derp_tx_queue and ml->events) and Tailcat's (its own
- * connection, queue, event group and node key, src/ml_tailcat.c). Filled once by
- * ml_relay_init() before its tasks start, read-only afterwards. */
+ * (ml->derp_relay, on ml->derp, ml->derp_tx_queue, ml->derp_wake_fd and ml->events) and
+ * Tailcat's (its own connection, queue, event group, wake fd and node key, src/ml_tailcat.c).
+ * Filled once by ml_relay_init() before its task starts, read-only afterwards. */
 #define ML_RELAY_TAILNET 0
 #define ML_RELAY_TAILCAT 1
 #define ML_PEER_KIND_TAILNET 0
 #define ML_PEER_KIND_TAILCAT 1
 typedef struct ml_relay {
-    microlink_t *ml;
+    struct microlink_s *ml;
     ml_derp_conn_t *conn;
     QueueHandle_t tx_queue;             /* ml_derp_tx_item_t */
     EventGroupHandle_t events;          /* its ML_EVT_DERP_* bits (ML_EVT_SHUTDOWN_REQUEST stays in ml->events) */
+    int *wake_fd;                       /* eventfd that ml_relay_queue_send signals (-1 = poll) */
+    uint32_t task_bit;                  /* ML_TASK_BIT_* of its I/O task */
     const uint8_t *node_public;         /* login key for ClientInfo */
     const uint8_t *node_private;
     uint8_t id;                         /* ML_RELAY_*: tags received packets */
-    void (*tick)(struct ml_relay *r);   /* each writer loop (~50 ms) if set */
+    void (*tick)(struct ml_relay *r);   /* each I/O loop if set */
 } ml_relay_t;
+
+/* ============================================================================
+ * Control Plane TLS State (CONFIG_ML_CTRL_TLS)
+ * ========================================================================== */
+
+typedef struct {
+    mbedtls_ssl_context ssl;        /* Owned exclusively by coord task */
+    mbedtls_ssl_config ssl_conf;
+#if ML_TLS_LEGACY_RNG
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context ctr_drbg;
+#endif
+    int sockfd;                     /* Copy of coord_sock for the BIO callbacks */
+    bool active;                    /* TLS session established */
+} ml_coord_tls_t;
+
+/* ============================================================================
+ * Coordination connection state (ml_coord.c, coord task only)
+ *
+ * Kept per instance, not as file statics: a coord task left running after a
+ * stop timeout (an orphaned context) must not free or write buffers that a
+ * newer instance's coord task is using.
+ * ========================================================================== */
+
+typedef struct {
+    /* Long-poll stream reassembly */
+    struct {
+        uint8_t *h2;   size_t h2_len,  h2_cap;    /* undecoded H2 bytes */
+        uint8_t *msg;  size_t msg_len, msg_cap;   /* stream-5 payload bytes */
+    } lp;
+    /* Server proactive frames (kept between handshake and H2 preface) */
+    uint8_t *extra_data;
+    int extra_data_len;
+    /* NodeKeyChallenge from EarlyNoise (kept between handshake and register) */
+    uint8_t node_key_challenge[32];
+    bool has_node_key_challenge;
+    /* Receive timeout the coord reads honour; SO_RCVTIMEO is only a slice
+     * of it (see coord_set_rcv_timeout) */
+    uint32_t rcv_timeout_ms;
+} ml_coord_state_t;
 
 /* ============================================================================
  * Main Context
@@ -541,32 +527,8 @@ struct microlink_s {
     /* State (atomic reads from any task, writes only from coord) */
     volatile microlink_state_t state;
     volatile uint32_t vpn_ip;
-
-    /* True when load_or_generate_keys() found every keypair in NVS at
-     * boot (i.e. this device has a persistent node identity). False
-     * when at least one keypair had to be freshly generated — the
-     * common case is a never-registered board or one that just went
-     * through microlink_factory_reset. */
-    bool identity_persistent;
-
-    /* Set by the coord task when it had to replace an expired node key while
-     * the WireGuard interface and the DERP session were already set up with
-     * the old one - neither can be re-keyed in place, so the application
-     * restarts the instance (the new key is in NVS by then). */
-    volatile bool restart_requested;
-
-    /* Identity from the last RegisterResponse — for display only. A failed
-     * registration is detected from RegisterResponse.Error / NodeKeyExpired /
-     * AuthURL (the fields the reference client acts on), NOT from this block:
-     * User.ID=0 is normal for auth-key and tag-owned nodes, and DisplayName is
-     * documented as an override, so empty is the usual case.
-     *
-     * register_user_id semantics:
-     *   -1 = no RegisterResponse parsed yet this boot
-     *    0 = registered with no bound user (auth-key or tag-owned) — NORMAL
-     *   >0 = a real user; register_user_name holds the display name */
-    int  register_user_id;
-    char register_user_name[48];
+    uint8_t vpn_ip6[16];                /* our tailnet IPv6 address, if has_vpn_ip6 */
+    volatile bool has_vpn_ip6;
 
     /* Event group (cross-task synchronization) */
     EventGroupHandle_t events;
@@ -574,16 +536,17 @@ struct microlink_s {
     /* Task handles */
     TaskHandle_t net_io_task;
     TaskHandle_t derp_tx_task;
-    TaskHandle_t derp_rx_task;
     TaskHandle_t coord_task;
     TaskHandle_t wg_mgr_task;
-    /* Tasks started by microlink_start() that have not signed off yet
-     * (ml_task_exiting). microlink_stop() waits for this to reach zero
-     * instead of sleeping a fixed 3 s and hoping: a coord task still inside
-     * poll_map_update() when microlink_destroy() freed the instance was a
-     * use-after-free PANIC on the reference router (reconnect burst). */
-    volatile int tasks_alive;
-    bool stop_incomplete;           /* a task outlived the stop wait: destroy must not free */
+
+    /* ML_TASK_BIT_* mask of worker tasks still running. Set by
+     * microlink_start() before each create, cleared by the task in
+     * ml_task_exit(). Only accessed with __atomic builtins. */
+    uint32_t tasks_alive;
+
+    /* True from microlink_start() until microlink_stop() has joined every
+     * task and released the per-run resources. */
+    bool started;
 
     /* Queues */
     QueueHandle_t derp_tx_queue;        /* -> derp_tx task */
@@ -592,6 +555,13 @@ struct microlink_s {
     QueueHandle_t stun_rx_queue;        /* net_io -> coord */
     QueueHandle_t coord_cmd_queue;      /* any -> coord */
     QueueHandle_t peer_update_queue;    /* coord -> wg_mgr */
+
+    /* Idle wakeups (event-driven tasks instead of fixed polling):
+     * wg_wake is given by every producer of wg_mgr's queues; derp_wake_fd is
+     * an eventfd signalled by ml_derp_queue_send() (-1 if unavailable). Both
+     * live as long as the context, so producers can signal them safely. */
+    SemaphoreHandle_t wg_wake;
+    int derp_wake_fd;
 
     /* Keys (loaded at init, read-only after) */
     uint8_t machine_private_key[32];    /* Noise machine key */
@@ -614,30 +584,32 @@ struct microlink_s {
 
     /* Coordination socket (owned exclusively by coord task) */
     int coord_sock;
-    bool       use_tls;                 /* true if login_server URL is https:// */
-    esp_tls_t *coord_tls;               /* NULL when use_tls is false */
+#ifdef CONFIG_ML_CTRL_TLS
+    ml_coord_tls_t coord_tls;
+#endif
+    ml_coord_state_t coord_st;          /* Owned exclusively by coord task */
     uint32_t h2_next_stream_id;         /* Next H2 stream ID for endpoint updates (odd, starts at 7) */
 
     /* WireGuard netif (owned exclusively by wg_mgr task) */
     void *wg_netif;
 
-    /* Upstream (physical STA) netif to pin the ESP's OWN control-plane +
-     * DERP sockets to, set by microlink_pin_wg_output_netif() in exit-node
-     * mode. When an exit node is active main flips netif_default to the WG
-     * tunnel; our self-origin control/DERP TCP must still egress the real
-     * uplink (else errno EHOSTUNREACH / MBEDTLS_ERR_NET_SEND_FAILED). NULL
-     * = exit-node off → netif_default is already the STA, no pin needed.
-     * Mirrors tailscale Go's bindToDevice for the control + DERP dialers. */
-    void *upstream_netif;
-
     /* Peers (owned exclusively by wg_mgr task) */
     ml_peer_t peers[ML_MAX_PEERS];
     int peer_count;
 
+    /* VPN IPs of peers with a usable WireGuard session (0 = none), written
+     * only by wg_mgr with atomic stores and read by ml_wg_mgr_peer_is_up()
+     * from any task. Slot i mirrors peers[i]. */
+    uint32_t wg_session_up_ip[ML_MAX_PEERS];
+
+    /* Paced CallMeMaybe sweep requested via ML_PEER_REQ_CMM_ALL (wg_mgr only) */
+    bool cmm_sweep_active;
+    int cmm_sweep_next;
+    uint64_t cmm_sweep_last_ms;
+
     /* STUN results (written by coord, read by coord only) */
     uint32_t stun_public_ip;
     uint16_t stun_public_port;
-    uint32_t last_ep_update_hash;   /* FNV-1a of the last endpoint update sent to control; 0 = none this session */
 
     /* STUN server cache (pre-resolved IPs, host byte order) */
     uint32_t stun_primary_ip;       /* derp9.tailscale.com resolved IPv4 */
@@ -661,87 +633,26 @@ struct microlink_s {
     /* DERP map (parsed from MapResponse, owned by coord task) */
     ml_derp_region_t derp_regions[ML_MAX_DERP_REGIONS];
     uint8_t derp_region_count;
-    uint16_t derp_home_region;     /* Currently active region (netcheck override may have replaced the default) */
-    uint16_t derp_region_default;  /* Configured default region — config.preferred_derp_region or ML_DERP_REGION fallback. The control plane itself does NOT send an independent suggestion; tailscale Go semantics. */
-
-    /* Most recent netcheck RTT measurements per derp_regions[] slot.
-     * Same index as derp_regions; 0 = no measurement / timed out. */
-    uint16_t derp_rtt_ms[ML_MAX_DERP_REGIONS];
-    bool netinfo_dirty;            /* derp_home_region changed since the last Hostinfo the control plane saw */
-    bool wg_tx_copyfree;           /* WireGuard TX: encrypt in place in the outgoing pbuf (true) or build + copy (false) */
-    /* The DERPMap the last netcheck measured (fingerprint of region ids,
-     * node hostnames and STUN ports), when it ran and what it picked - a
-     * DERPMap arriving again unchanged on the stream reuses the result
-     * instead of blocking the coord task for another sweep. */
-    uint32_t netcheck_map_fp;
-    uint64_t netcheck_done_ms;
-    uint16_t netcheck_best;
-    bool netcheck_home_picked;     /* netcheck override has chosen the home region in this run (the first pick is not sticky) */
-
-    /* ml_get_time_ms() value when state last transitioned to CONNECTED. 0 means
-     * this instance has never been connected; it is NOT cleared when the
-     * control connection drops (#90 relies on that: "a map of this run is
-     * held"). Used for the GUI tailnet uptime row. */
-    uint64_t connected_at_ms;
-    bool lp_full_map_owed;         /* the fetch was skipped at this reconnect (#90): the stream's first full map replaces it */
-    bool map_stale;                /* ...and that map did not fit either: the map held may miss what changed during the outage */
-    uint8_t ctrl_nomem_streak;     /* consecutive control sessions that ended because a receive buffer could not be allocated (#90) */
-
-    /* ml_get_time_ms() captured at the top of the DERP I/O task's most
-     * recent loop iteration. A frozen value means that task is wedged in
-     * a socket call — external diagnostics watch the climbing age to catch
-     * the silent control-plane stall. Written every loop by the DERP task,
-     * read cross-task (volatile, 64-bit read may tear but a stale ms
-     * sample is harmless for an age computation). */
-    volatile uint64_t derp_last_heartbeat_ms;
-
-    /* ml_get_time_ms() of the most recent frame RECEIVED from the control
-     * plane on the long-poll H2 stream (PONG, server PING, SETTINGS,
-     * keepalive, or a real MapResponse) — i.e. genuine proof the server is
-     * still talking to us. Distinct from the coord task's last_activity_ms
-     * watchdog, which is ALSO reset by our own 5 s PING *send* and therefore
-     * stays fresh even when the connection has gone half-open / black-hole
-     * (the 2026-05-26 wedge: web shows Connected while the control plane
-     * marks us offline). The SD recorder samples now - ctrl_last_rx_ms as
-     * coord_age, so a climbing value pinpoints exactly that silent stall. */
-    volatile uint64_t ctrl_last_rx_ms;
-
-    /* ml_get_time_ms() of the most recent DATA frame received on the
-     * long-poll map stream (H2 stream 5) specifically — real MapResponses
-     * and the ~60 s mapSession keepalives, NOTHING else. Unlike
-     * ctrl_last_rx_ms this is NOT advanced by transport-level chatter
-     * (PONGs to our own 5 s PINGs, SETTINGS), so it keeps climbing when a
-     * front end / load balancer keeps the HTTP/2 connection alive while
-     * the server-side mapSession is already gone — the #32 failure: node
-     * "offline" in the admin console for hours, device thinks all is well.
-     * The COORD_LONG_POLL stream watchdog reconnects off this clock. */
-    volatile uint64_t ctrl_stream_rx_ms;
-
-    /* Long-poll MapResponse reassembly buffer. The streamed map session is length-prefixed; see
-     * tailscale/control/controlclient/direct.go:1304-1311, which reads a 4-byte LITTLE-ENDIAN size
-     * and then exactly that many bytes. A message can span several H2 DATA frames and several Noise
-     * frames, so the reader must accumulate — do_map_exchange already does, for the reason its own
-     * comment gives ("a single H2 frame can span multiple Noise frames"); the long-poll path did not. */
-    /* HTTP/2 frame reassembly for the long-poll socket. A DATA frame whose
-     * payload is split across two reads must be completed, not dropped. */
-    uint8_t *h2_acc;
-    size_t   h2_acc_len;
-    size_t   h2_acc_cap;     /* allocated size (#48: not fixed without PSRAM) */
-
-    uint8_t *lp_acc;         /* PSRAM: ML_JSON_BUFFER_SIZE + 1, lazily allocated;
-                              * no PSRAM (#48): grown on demand, freed when empty */
-    size_t   lp_acc_len;
-    size_t   lp_acc_cap;     /* allocated size */
-    size_t   lp_skip;        /* #48, no PSRAM: bytes of a too-large message still to discard */
+    uint16_t derp_home_region;      /* Our PreferredDERP region */
+    /* esphome-tailcat: netcheck override (config.netcheck_override_enabled), see
+     * ml_netcheck_apply in ml_netcheck.c. Owned by the coord task. */
+    uint16_t netcheck_region;       /* home region picked by latency, 0 = none yet */
+    uint16_t derp_rtt_ms[ML_MAX_DERP_REGIONS];   /* aligned with derp_regions[], 0 = no answer */
+    uint32_t netcheck_map_fp;       /* fingerprint of the map last measured */
+    uint64_t netcheck_done_ms;      /* when, 0 = never */
+    uint16_t netcheck_best;         /* fastest usable region of that measurement */
+    bool netcheck_pending;          /* a DERPMap arrived: measure on the long-poll loop */
+    /* esphome-tailcat: control sessions in a row that ended because a map buffer could not
+     * be allocated, counted once this instance has been connected (coord task only). The
+     * heap does not defragment by waiting, so the owner may restart the stack, which
+     * fetches the map first as boot does. Read by microlink_get_ctrl_nomem_streak. */
+    volatile uint8_t ctrl_nomem_streak;
+    bool ctrl_alloc_failed;
+    bool ctrl_was_connected;
 
     /* Key expiry (parsed from MapResponse self-node) */
     int64_t key_expiry_epoch;       /* Unix epoch seconds, 0 = no expiry */
-    bool key_expired;               /* Node.Expired, or KeyExpiry reached by the control clock */
-    /* MapResponse.ControlTime: the control plane's clock, so that KeyExpiry
-     * can be checked without a synced local clock (the reference client does
-     * the same). Advanced locally from the moment it was received. */
-    int64_t control_time_epoch;     /* 0 = never received */
-    uint64_t control_time_rx_ms;
+    bool key_expired;               /* true if Node.Expired == true */
 
     /* Resolved timing (set during init from config, 0 = default) */
     uint32_t t_disco_heartbeat_ms;
@@ -764,31 +675,32 @@ struct microlink_s {
     char nvs_auth_key[96];
     char nvs_device_name[48];
 
+    /* Pending interactive login (empty = none). Written by the coord task
+     * under ml_coord's auth_url lock, read by microlink_get_auth_url(). */
+    char auth_url[MICROLINK_AUTH_URL_MAX];
+
     /* Control plane host override (empty = use ML_CTRL_HOST default).
-     * Set from NVS at boot for Headscale/Ionscale/custom coordinators,
-     * or from microlink_config_t.ctrl_host when supplied directly. */
+     * Set from config struct or NVS at boot for Headscale/Ionscale/custom
+     * coordinators. */
     char ctrl_host[64];
+    char ctrl_authority[72];        /* esphome-tailcat: host:port when the port is not the default */
 
-    /* Parsed host and port from ctrl_host (filled lazily by do_tcp_connect).
-     * ctrl_host_parsed is the bare hostname/IP, ctrl_port_str the port as
-     * decimal string (default "80" http / "443" https), ctrl_host_hdr is the
-     * value to use in HTTP "Host:" / HTTP/2 ":authority" (host, plus ":port"
-     * iff non-default). */
-    char ctrl_host_parsed[64];
-    char ctrl_port_str[8];
-    char ctrl_host_hdr[72];
-
-    /* Noise server static public key fetched from the custom control plane
-     * via GET /key?v=<ML_CTRL_PROTOCOL_VER>. Valid only when ctrl_noise_pubkey_valid is true;
-     * otherwise ml_noise_init falls back to the hardcoded Tailscale SaaS
-     * server key. */
+    /* Control plane Noise public key override (from config struct;
+     * ctrl_noise_pubkey_set false = use CONFIG_ML_CTRL_NOISE_PUBKEY_HEX
+     * or the built-in Tailscale key) */
     uint8_t ctrl_noise_pubkey[32];
-    bool ctrl_noise_pubkey_valid;
+    bool ctrl_noise_pubkey_set;
 
-    /* Subnet routes to advertise on register (Hostinfo.RoutableIPs).
-     * Newline-separated CIDR string copied from microlink_config_t.advertise_routes.
-     * Empty = no routes hirdetve. */
-    char advertise_routes[256];
+    /* Advertised subnet routes (Hostinfo.RoutableIPs), parsed at init */
+    ml_route_t routes[ML_MAX_ROUTES];
+    uint8_t route_count;
+    ml_route6_t routes6[ML_MAX_ROUTES];   /* advertised IPv6 prefixes */
+    uint8_t route6_count;
+    /* VPN IP last pushed to ml_filter_set_local() (0 = not yet). Per
+     * context, so a re-created instance always pushes it again (ml_filter
+     * is reset in microlink_destroy). */
+    uint32_t filter_local_ip;
+    bool filter_local_ip6;              /* has_vpn_ip6 when last pushed */
 
     /* Debug flags (bitmask from NVS, checked at runtime for verbose logging) */
     uint8_t debug_flags;  /* bit 0: DISCO, bit 1: WG, bit 2: DERP, bit 3: coord */
@@ -806,106 +718,90 @@ struct microlink_s {
  * Internal Function Declarations (per-module)
  * ========================================================================== */
 
+/* microlink.c - worker task lifecycle */
+
+/** ML_TASK_BIT_* mask of worker tasks still running (0 = all exited). */
+uint32_t ml_tasks_alive(const microlink_t *ml);
+
+/** Debug trace of free internal RAM at a teardown step (ESP_LOGD under the
+ *  "ml_heap" tag; enable with esp_log_level_set("ml_heap", ESP_LOG_DEBUG) on
+ *  a build with CONFIG_LOG_MAXIMUM_LEVEL >= DEBUG). */
+#define ML_HEAP_TRACE(step) \
+    ESP_LOGD("ml_heap", "%-28s internal=%u psram=%u", (step), \
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), \
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM))
+
+/** True once microlink_stop() has requested shutdown. Long-running loops and
+ *  retry/backoff paths check this so stop does not have to wait out a full
+ *  network timeout. */
+bool ml_shutdown_requested(const microlink_t *ml);
+
+/** Terminate the calling worker task: clears its task handle and liveness bit,
+ *  then deletes the task. Never returns. The context must not be touched after
+ *  this call; clearing the bit is what allows microlink_destroy() to free it. */
+void ml_task_exit(microlink_t *ml, uint32_t task_bit) __attribute__((noreturn));
+
+/* ml_ota.c: firmware rollback guard (no-ops without CONFIG_ML_OTA_ROLLBACK) */
+void ml_ota_check_pending(void);   /* at start: arm the rollback timer */
+void ml_ota_confirm(void);         /* on CONNECTED: keep the new firmware */
+
+/* IPv4 address (host byte order) of the LAN interface (WiFi station or
+ * Ethernet, never cellular PPP) that peers on the same network can reach
+ * directly: the default interface if it is one, else the first that is up.
+ * Advertised as the "Local" endpoint. False if there is none. */
+bool ml_lan_ipv4(uint32_t *ip_out);
+
 /* ml_net_io.c */
 void ml_net_io_task(void *arg);
 
 /* ml_derp.c */
 void ml_derp_tx_task(void *arg);
-void ml_derp_rx_task(void *arg);
-esp_err_t ml_wg_set_tx_copyfree(microlink_t *ml, bool on);
+esp_err_t ml_derp_connect(microlink_t *ml);
 void ml_derp_disconnect(microlink_t *ml);
-
-/* Every microlink task calls this as its LAST statement before
- * vTaskDelete(NULL): after it returns the task must not touch ml again,
- * because microlink_stop() may already be tearing the instance down. */
-void ml_task_exiting(microlink_t *ml);
-/* Generate a new WireGuard (node) keypair and persist it; the control plane
- * said the old one expired. */
-void ml_rotate_node_key(microlink_t *ml);
-
-/* ml_derp.c: drop the TLS session saved for resumption (destroy path). */
-void ml_derp_free_saved_session(microlink_t *ml);
 esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
                               const uint8_t *data, size_t len);
 /* esphome-tailcat: the same, per relay (ml_derp.c). ml_derp_* act on ml->derp_relay, and
  * ml_derp_queue_send picks the relay with ml_relay_for_key. */
 void ml_relay_init(ml_relay_t *r, microlink_t *ml, uint8_t id, ml_derp_conn_t *conn,
-                   QueueHandle_t tx_queue, EventGroupHandle_t events,
-                   const uint8_t *node_public, const uint8_t *node_private);
-void ml_relay_tx_task(void *arg);       /* arg: ml_relay_t* */
-void ml_relay_rx_task(void *arg);
+                   QueueHandle_t tx_queue, EventGroupHandle_t events, int *wake_fd,
+                   uint32_t task_bit, const uint8_t *node_public, const uint8_t *node_private);
+void ml_relay_io_task(void *arg);       /* arg: ml_relay_t* */
 void ml_relay_disconnect(ml_relay_t *r);
-void ml_relay_free_saved_session(ml_relay_t *r);
 esp_err_t ml_relay_queue_send(ml_relay_t *r, const uint8_t *dest_key,
                                const uint8_t *data, size_t len);
 
-/* ml_coord.c */
-void ml_coord_task(void *arg);
-/* Pin a freshly-created BSD socket (control-plane or DERP) to ml->upstream_netif
- * via SO_BINDTODEVICE so the ESP's own self-origin traffic always egresses the
- * physical uplink, never the exit-node WG tunnel. No-op when no upstream is
- * pinned (exit-node off). Defined in ml_coord.c, also called from ml_derp.c. */
-void ml_bind_sock_to_upstream(microlink_t *ml, int fd);
-
-/* ml_wg_mgr.c */
-void ml_wg_mgr_task(void *arg);
-
 /* esphome-tailcat: Tailcat (src/ml_tailcat.c). Every hook is safe with Tailcat off. */
 esp_err_t ml_tailcat_init(microlink_t *ml);          /* microlink_init: keys, relay, address */
-esp_err_t ml_tailcat_start(microlink_t *ml);         /* microlink_start: relay tasks */
-void ml_tailcat_stop(microlink_t *ml);               /* microlink_stop: wake its relay socket */
+esp_err_t ml_tailcat_start(microlink_t *ml);         /* microlink_start: relay task */
 void ml_tailcat_deinit(microlink_t *ml);             /* microlink_destroy */
 bool ml_tailnet_enabled(const microlink_t *ml);      /* false only for Tailcat alone */
 void ml_tailcat_coord_run(microlink_t *ml);          /* coord task body without a tailnet */
-/* esphome-tailcat: the tailnet packet filter (include/ml_filter.h, src/ml_filter_glue.c). */
-struct cJSON;
-void ml_filter_init(void);                           /* once, before any task starts */
-/* coord: a MapResponse's PacketFilter and PacketFilters (NULL = absent); new_session = the
- * first message of a map request or long poll. */
-void ml_filter_apply(const struct cJSON *base, const struct cJSON *sets, bool new_session);
-void ml_filter_deny_all(void);                       /* coord: the filter could not be read */
-void ml_filter_attach(void *wg_netif);               /* wg_mgr: hook it into the WireGuard netif */
-
 void ml_tailcat_rebind(microlink_t *ml);             /* network changed: redial its relay */
 void ml_tailcat_keys_lock(microlink_t *ml);          /* peer key/kind/active (no-op if off) */
 void ml_tailcat_keys_unlock(microlink_t *ml);
 ml_relay_t *ml_relay_for_key(microlink_t *ml, const uint8_t key[32]);
-bool ml_tailcat_relay_target(ml_relay_t *r, const char **host, int *port);
-struct pbuf;
 struct netif;
 void ml_tailcat_set_route_netif(struct netif *netif);              /* tcpip thread only */
-void ml_wg_mgr_send_cmm(microlink_t *ml, uint32_t peer_vpn_ip);
-esp_err_t ml_wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip);
-bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip);
+bool ml_tailcat_relay_target(ml_relay_t *r, const char **host, int *port);
 
-/* ml_stun.c */
-esp_err_t ml_stun_resolve_servers(microlink_t *ml);
-esp_err_t ml_stun_send_probe(microlink_t *ml, const char *server, uint16_t port);
-esp_err_t ml_stun_send_probe_to(microlink_t *ml, uint32_t server_ip, uint16_t port);
-esp_err_t ml_stun_send_probe_ipv6(microlink_t *ml, const uint8_t *server_ip6, uint16_t port);
-
-/* DERP region latency probe. Pings every region (one node each) with
- * a STUN binding request in parallel, measures RTT, returns the
- * region_id with the lowest RTT. Returns 0 if nothing responded. */
-uint16_t ml_netcheck_pick_best_derp(microlink_t *ml);
-/* esphome-tailcat: ml_netcheck_pick_best_derp over any region list (rtt_ms may be NULL). */
-uint16_t ml_netcheck_pick_best_in(microlink_t *ml, const ml_derp_region_t *regions, int region_count,
-                                  uint16_t *rtt_ms);
 /* esphome-tailcat: one DERPMap region object into *r (ml_coord.c's parser). */
 struct cJSON;
-void ml_derp_region_from_json(ml_derp_region_t *r, struct cJSON *region_obj);
-
-/* Whether a region may be the home region: not marked Avoid by the control
- * plane and with at least one node that relays (not STUN-only). */
+void ml_derp_region_from_json(ml_derp_region_t *r, const struct cJSON *region_obj);
+/* esphome-tailcat: DERP latency probe over a region list (ml_netcheck.c, rtt_ms may be
+ * NULL); returns the fastest region that can be home, 0 if none answered. */
+uint16_t ml_netcheck_pick_best_in(microlink_t *ml, const ml_derp_region_t *regions,
+                                  int region_count, uint16_t *rtt_ms);
 bool ml_netcheck_region_can_be_home(const ml_derp_region_t *r);
 
-/* Whether the home region in use stays although another region measured
- * faster. The reference client's rule (tailscale net/netcheck,
- * addReportHistoryAndSetPreferredDERP): a region that still answers - a STUN
- * reply (cur_rtt_ms > 0) or a live relay connection - is kept unless the
- * fastest one is at least min_gain_ms AND a third faster. A home-region change
- * is a relay reconnect plus an announcement every peer has to pick up, so two
- * regions a few ms apart must not trade places with every measurement. */
+/* esphome-tailcat: after a DERPMap, measure the regions and move the home region when the
+ * netcheck override is on. Returns true when the home region changed (the control plane
+ * then needs an endpoint update carrying the new PreferredDERP). */
+bool ml_netcheck_apply(microlink_t *ml);
+
+/* Whether the home region in use stays although another region measured faster. The
+ * reference client's rule (tailscale net/netcheck, addReportHistoryAndSetPreferredDERP):
+ * a region that still answers is kept unless the fastest one is at least min_gain_ms AND
+ * a third faster, so two regions a few ms apart do not trade places on every map. */
 static inline bool ml_netcheck_keep_current(uint16_t cur_rtt_ms, uint16_t best_rtt_ms,
                                             bool cur_reachable, uint32_t min_gain_ms) {
     if (!cur_reachable) return false;
@@ -913,10 +809,45 @@ static inline bool ml_netcheck_keep_current(uint16_t cur_rtt_ms, uint16_t best_r
     if ((uint32_t)best_rtt_ms * 3 > (uint32_t)cur_rtt_ms * 2) return true;
     return false;
 }
+
+/* ml_coord.c */
+void ml_coord_task(void *arg);
+
+/* ml_wg_mgr.c */
+void ml_wg_mgr_task(void *arg);
+
+/* Wake the wg_mgr task after queueing work for it (safe from any task). */
+static inline void ml_wg_mgr_wake(microlink_t *ml) {
+    if (ml && ml->wg_wake) xSemaphoreGive(ml->wg_wake);
+}
+/* True if wg_mgr last saw a usable WireGuard session to vpn_ip. Reads the
+ * table wg_mgr publishes (wg_session_up_ip), so it is safe from any task;
+ * the answer may be up to ~100 ms old. */
+bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip);
+/* Queue ML_PEER_REQ_HANDSHAKE / ML_PEER_REQ_CMM_ALL for the wg_mgr task.
+ * Non-blocking and safe from any task. Application-facing code must use
+ * this rather than touching peers[] or WireGuard state itself. */
+esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip);
+void ml_wg_mgr_update_transport(microlink_t *ml);
+
+/* ml_stun.c */
+esp_err_t ml_stun_resolve_servers(microlink_t *ml);
+esp_err_t ml_stun_send_probe(microlink_t *ml, const char *server, uint16_t port);
+esp_err_t ml_stun_send_probe_to(microlink_t *ml, uint32_t server_ip, uint16_t port);
+esp_err_t ml_stun_send_probe_ipv6(microlink_t *ml, const uint8_t *server_ip6, uint16_t port);
 bool ml_stun_parse_response(const uint8_t *data, size_t len,
                              uint32_t *out_ip, uint16_t *out_port);
 bool ml_stun_parse_response_ipv6(const uint8_t *data, size_t len,
                                   uint8_t *out_ip6, uint16_t *out_port);
+
+/* ml_coord_tls.c (CONFIG_ML_CTRL_TLS) */
+#ifdef CONFIG_ML_CTRL_TLS
+int ml_coord_tls_handshake(microlink_t *ml, const char *hostname);
+int ml_coord_tls_send(microlink_t *ml, const uint8_t *data, size_t len);
+int ml_coord_tls_recv(microlink_t *ml, uint8_t *buf, size_t len);
+size_t ml_coord_tls_pending(microlink_t *ml);
+void ml_coord_tls_free(microlink_t *ml);
+#endif
 
 /* ml_noise.c */
 void ml_noise_init(ml_noise_state_t *state,
@@ -951,13 +882,21 @@ esp_err_t ml_peer_nvs_init(void);
 void ml_peer_nvs_deinit(void);
 esp_err_t ml_peer_nvs_save(const ml_peer_t *peer);
 int ml_peer_nvs_load_all(ml_peer_t *peers, int max_peers);
-esp_err_t ml_peer_nvs_remove(const uint8_t public_key[32]);
 esp_err_t ml_peer_nvs_clear(void);
+esp_err_t ml_peer_nvs_remove(const uint8_t *public_key);
+/* Defer the flash writes of saves/removes until the matching batch_end()
+ * (nestable), so a batch costs at most one write. wg_mgr task only. */
+void ml_peer_nvs_batch_begin(void);
+void ml_peer_nvs_batch_end(void);
 
 #ifdef CONFIG_ML_ZERO_COPY_WG
 /* ml_zerocopy.c */
 esp_err_t ml_zerocopy_init(microlink_t *ml);
-void ml_zerocopy_deinit(microlink_t *ml);
+/* ESP_FAIL if tcpip_thread could not be reached: the PCB is then still
+ * registered (its callback detached from ml, parked in zc.stale_pcb so
+ * nothing sends on it and the BSD socket fallback is used), and the caller
+ * must not free state reachable from it. A later call retries. */
+esp_err_t ml_zerocopy_deinit(microlink_t *ml);
 esp_err_t ml_zerocopy_send(microlink_t *ml, const uint8_t *data, size_t len,
                             uint32_t dest_ip, uint16_t dest_port);
 #endif

@@ -70,20 +70,25 @@
 #define REJECT_AFTER_TIME			(180)
 #define REKEY_TIMEOUT				(5)
 #define KEEPALIVE_TIMEOUT			(10)
-/* Max consecutive handshake init attempts before giving up (matches
- * wireguard-go MAX_TIMER_HANDSHAKES). 18 × REKEY_TIMEOUT = 90s total. */
-#define MAX_HANDSHAKE_ATTEMPTS		(18)
+// Matches WireGuard/wireguard-go's device/timers.go RekeyAttemptTime /
+// MaxTimerHandshakes. Without this cap, a peer with active=true but no
+// established session (unreachable, or has trimmed us from its allowed-peer
+// list) gets a handshake initiation retried forever at REKEY_TIMEOUT
+// cadence - harmless on a desktop/server, but a real per-attempt crypto
+// cost (X25519 + a full handshake message build) on a constrained
+// embedded target, indefinitely, for a peer that may never come back.
+// Found via a real production incident: a peer with no known direct
+// endpoint (routed over DERP, ip left as 0.0.0.0) retried every 5s
+// indefinitely once wireguardif_connect_derp()/wireguardif_connect() set
+// it active, with nothing in this file or its caller ever bounding it.
+#define REKEY_ATTEMPT_TIME			(90)
+#define MAX_TIMER_HANDSHAKES		((REKEY_ATTEMPT_TIME) / (REKEY_TIMEOUT) - 1)
 
 // DERP relay output callback for peers without direct endpoints
 // peer_public_key: 32-byte public key to identify the destination peer
 // data: WireGuard packet to send (handshake or transport data)
 // len: length of data
 // Returns: ERR_OK on success, error code on failure
-// esphome-tailcat: the tailnet packet filter. in: true = let this inbound IPv4 packet (the
-// first n bytes of it) through. out: note an outbound IPv4 packet. Device identity only.
-typedef bool (*wireguard_ip4_in_filter_fn)(const uint8_t *pkt, size_t n, void *ctx);
-typedef void (*wireguard_ip4_out_note_fn)(const uint8_t *pkt, size_t n, void *ctx);
-
 typedef err_t (*wireguard_derp_output_fn)(const uint8_t *peer_public_key, const uint8_t *data, size_t len, void *ctx);
 
 // Callback for sending WireGuard packets via external UDP socket (magicsock mode)
@@ -93,16 +98,13 @@ typedef err_t (*wireguard_derp_output_fn)(const uint8_t *peer_public_key, const 
 // len: length of data
 // Returns: ERR_OK on success, error code on failure
 typedef err_t (*wireguard_udp_output_fn)(uint32_t dest_ip, uint16_t dest_port, const uint8_t *data, size_t len, void *ctx);
-
-// Optional pair for magicsock mode that avoids the per-packet copies:
-//  tx_pbuf_alloc_fn: a contiguous pbuf of `len` bytes with PBUF_TRANSPORT headroom; the
-//    transport packet is built and encrypted in place in it. NULL -> the caller falls back
-//    to pbuf_alloc(PBUF_TRANSPORT, len, PBUF_RAM).
-//  udp_pbuf_output_fn: send that pbuf as it is (udp_sendto prepends the headers into the
-//    headroom). The callback must not free or keep it; the caller frees it afterwards, so
-//    a driver that keeps a reference must take its own (pbuf_ref), as lwIP's do.
-typedef struct pbuf *(*wireguard_tx_pbuf_alloc_fn)(u16_t len, void *ctx);
-typedef err_t (*wireguard_udp_pbuf_output_fn)(uint32_t dest_ip, uint16_t dest_port, struct pbuf *p, void *ctx);
+/* Same thing, but handed the encrypted pbuf itself. The byte-buffer form above
+ * forces a mem_malloc and a linearising copy here, and typically a second
+ * pbuf_alloc and copy inside the integrator's sender - two allocations and two
+ * ~1.3 KB copies per packet, all of it on the TCPIP thread. The encrypted pbuf
+ * is already PBUF_TRANSPORT with room for the UDP/IP headers, so udp_sendto()
+ * can take it as-is. */
+typedef err_t (*wireguard_udp_output_pbuf_fn)(uint32_t dest_ip, uint16_t dest_port, struct pbuf *q, void *ctx);
 
 struct wireguard_keypair {
 	bool valid;
@@ -119,7 +121,7 @@ struct wireguard_keypair {
 	uint32_t last_tx;
 	uint32_t last_rx;
 
-	uint32_t replay_bitmap;
+	uint64_t replay_bitmap;
 	uint64_t replay_counter;
 
 	uint32_t local_index; // This is the index we generated for our end
@@ -127,7 +129,6 @@ struct wireguard_keypair {
 };
 
 struct wireguard_handshake {
-	uint32_t created_millis;   /* wireguard_sys_now() when the handshake state was created; expires after REJECT_AFTER_TIME*3 */
 	bool valid;
 	bool initiator;
 	uint32_t local_index;
@@ -154,9 +155,6 @@ struct wireguard_peer {
 	// this peer uses that identity only, and an initiation addressed to the other identity
 	// is refused for this peer.
 	uint8_t identity;
-	// esphome-tailcat: true = the peer carries IPv6 only. It has no IPv4 allowed IP,
-	// is never chosen for IPv4 output, and any IPv4 it sends is dropped after decryption.
-	bool ipv6_only;
 
 	// This is the configured IP of the peer (endpoint)
 	ip_addr_t connect_ip;
@@ -168,18 +166,6 @@ struct wireguard_peer {
 	uint16_t keepalive_interval;
 
 	struct wireguard_allowed_ip allowed_source_ips[WIREGUARD_MAX_SRC_IPS];
-
-#if LWIP_IPV6
-	// The peer's single IPv6 tunnel address (an exact /128), set with
-	// wireguardif_set_peer_ip6(). Kept apart from allowed_source_ips[] on
-	// purpose: those entries are IPv4 prefixes, and lwIP's ip_addr_netcmp()
-	// would compare the first word of an IPv6 entry as if it were IPv4.
-	// Inbound IPv6 is accepted only from this address and outbound IPv6 is
-	// sent only to the peer that owns it. ip6_valid false = no IPv6 for
-	// this peer (inbound IPv6 from it is dropped).
-	bool ip6_valid;
-	ip6_addr_t ip6;
-#endif
 
 	uint8_t public_key[WIREGUARD_PUBLIC_KEY_LEN];
 	uint8_t preshared_key[WIREGUARD_SESSION_KEY_LEN];
@@ -218,26 +204,14 @@ struct wireguard_peer {
 	// last_tx and last_rx of data packets
 	uint32_t last_tx;
 	uint32_t last_rx;
-	// Last authenticated packet (handshake or data) that arrived from a real UDP
-	// source, i.e. not relayed by DERP; 0 = never. last_rx counts both paths, so
-	// it cannot tell whether the direct endpoint still works: a peer whose
-	// packets only reach us through DERP keeps last_rx fresh while every packet
-	// we send to the stale direct endpoint is lost.
-	uint32_t last_rx_direct;
-	// First data packet sent since the last authenticated packet arrived, 0 = nothing
-	// unanswered. wireguard-go's timerNewHandshake: armed by data (not keepalives),
-	// disarmed by anything authenticated from the peer, fires after 15 s.
-	uint32_t last_data_tx;
 
 	// We set this flag on RX/TX of packets if we think that we should initiate a new handshake
 	bool send_handshake;
 
-	// Consecutive handshake init attempts since last successful session.
-	// Incremented in wireguard_start_handshake(), reset in wireguard_start_session().
-	// When >= MAX_HANDSHAKE_ATTEMPTS, should_send_initiation() stops emitting
-	// to avoid wasted retries against peers that have us trimmed. Outgoing
-	// traffic (ERR_CONN path in wireguardif_output_to_peer) re-arms.
-	uint8_t handshake_attempts;
+	// Count of consecutive handshake initiations sent since the last completed
+	// session (or since active connect was requested), for the MAX_TIMER_HANDSHAKES
+	// give-up cap - see REKEY_ATTEMPT_TIME above.
+	uint16_t handshake_attempts;
 };
 
 // esphome-tailcat: a second local static key on the same device, so one interface and
@@ -255,6 +229,11 @@ struct wireguard_identity {
 	uint8_t label_mac1_key[WIREGUARD_SESSION_KEY_LEN];
 };
 
+/* Inbound packet filter: return true to deliver. */
+typedef bool (*wireguard_ip_filter_fn)(void *ctx, const uint8_t *pkt, size_t len);
+/* Outbound packet observer (sees at most the first 28 bytes). */
+typedef void (*wireguard_ip_note_fn)(void *ctx, const uint8_t *pkt, size_t len);
+
 struct wireguard_device {
 	// Maybe have a "Device private" member to abstract these?
 	struct netif *netif;
@@ -270,7 +249,7 @@ struct wireguard_device {
  	uint8_t label_cookie_key[WIREGUARD_SESSION_KEY_LEN];
 	uint8_t label_mac1_key[WIREGUARD_SESSION_KEY_LEN];
 
-	// Identity 1 (identity 0 is the key above). valid false = not configured.
+	// esphome-tailcat: identity 1 (identity 0 is the key above). valid false = not configured.
 	struct wireguard_identity second;
 
 	// List of peers associated with this device
@@ -283,19 +262,19 @@ struct wireguard_device {
 	// UDP output callback for magicsock mode (external unified socket)
 	wireguard_udp_output_fn udp_output_fn;
 	void *udp_output_ctx;
-
-	// Copy-free variant (see the typedefs): both or neither
-	wireguard_tx_pbuf_alloc_fn tx_pbuf_alloc_fn;
-	wireguard_udp_pbuf_output_fn udp_pbuf_output_fn;
-	void *tx_pbuf_ctx;
+	wireguard_udp_output_pbuf_fn udp_output_pbuf_fn;
+	void *udp_output_pbuf_ctx;
 
 	// Force all peer output through DERP relay (cellular mode)
 	bool force_derp_output;
 
-	// esphome-tailcat: tailnet packet filter hooks (wireguardif_set_ip4_filter), NULL = none
-	wireguard_ip4_in_filter_fn ip4_in_filter;
-	wireguard_ip4_out_note_fn ip4_out_note;
-	void *ip4_filter_ctx;
+	// Optional IP packet filter (e.g. tailnet ACLs): rx_filter_fn decides
+	// whether a decrypted inbound packet is delivered; tx_note_fn sees the
+	// start (up to 28 bytes) of every outbound packet. Set once at init.
+	// esphome-tailcat: both apply to peers of the device identity only.
+	wireguard_ip_filter_fn rx_filter_fn;
+	wireguard_ip_note_fn tx_note_fn;
+	void *filter_ctx;
 
 	bool valid;
 };
@@ -353,10 +332,10 @@ struct message_transport_data {
 // Initialise the WireGuard system - need to call this before anything else
 void wireguard_init();
 bool wireguard_device_init(struct wireguard_device *device, const uint8_t *private_key);
-/* identity: WIREGUARD_IDENTITY_DEVICE or WIREGUARD_IDENTITY_SECOND (must be configured). */
+/* esphome-tailcat: identity is WIREGUARD_IDENTITY_DEVICE or WIREGUARD_IDENTITY_SECOND (must be configured). */
 bool wireguard_peer_init(struct wireguard_device *device, struct wireguard_peer *peer, const uint8_t *public_key, const uint8_t *preshared_key, uint8_t identity);
-/* Configure identity 1 from a private key. Refused (false) when the key is invalid, equals the
- * device key, or a valid peer already uses identity 1. The private key is clamped and kept. */
+/* esphome-tailcat: configure identity 1 from a private key. Refused (false) when the key is invalid,
+ * equals the device key, or a valid peer already uses identity 1. The private key is clamped and kept. */
 bool wireguard_device_set_identity(struct wireguard_device *device, const uint8_t *private_key);
 /* true when identity is 0 with a valid device, or 1 and configured. */
 bool wireguard_identity_valid(const struct wireguard_device *device, uint8_t identity);
@@ -368,19 +347,10 @@ struct wireguard_peer *peer_lookup_by_peer_index(struct wireguard_device *device
 struct wireguard_peer *peer_lookup_by_receiver(struct wireguard_device *device, uint32_t receiver);
 struct wireguard_peer *peer_lookup_by_handshake(struct wireguard_device *device, uint32_t receiver);
 
-/* false when the handshake state is gone (expired or never completed); nothing is changed then. */
-bool wireguard_start_session(struct wireguard_peer *peer, bool initiator);
+void wireguard_start_session(struct wireguard_peer *peer, bool initiator);
 
-/* Returns the keypair the caller should keep using: the promoted current one when the
- * received key was 'next', otherwise the received one. */
-struct wireguard_keypair *keypair_update(struct wireguard_peer *peer, struct wireguard_keypair *received_keypair);
+void keypair_update(struct wireguard_peer *peer, struct wireguard_keypair *received_keypair);
 void keypair_destroy(struct wireguard_keypair *keypair);
-bool wireguard_keypair_expired(const struct wireguard_keypair *keypair);
-/* Expire the handshake and each of the three transport keypairs independently (WireGuard 6.2: a key
- * is unusable after REJECT_AFTER_TIME or REJECT_AFTER_MESSAGES; unfinished handshake state after 3x). */
-void wireguard_expire_keys(struct wireguard_peer *peer);
-void wireguard_destroy_handshake(struct wireguard_peer *peer);
-void wireguard_expire_handshake(struct wireguard_peer *peer);
 
 struct wireguard_keypair *get_peer_keypair_for_idx(struct wireguard_peer *peer, uint32_t idx);
 bool wireguard_check_replay(struct wireguard_keypair *keypair, uint64_t seq);
@@ -403,13 +373,9 @@ bool wireguard_check_mac2(struct wireguard_device *device, const uint8_t *data, 
 
 bool wireguard_expired(uint32_t created_millis, uint32_t valid_seconds);
 
-void wireguard_encrypt_packet(uint8_t *dst, const uint8_t *src, size_t src_len, struct wireguard_keypair *keypair);
-/* Authenticates, then runs the anti-replay window; false for a forged, replayed, too-short or
- * counter-exhausted packet. Keepalives (empty payload) go through the same checks. */
 bool wireguard_decrypt_packet(uint8_t *dst, const uint8_t *src, size_t src_len, uint64_t counter, struct wireguard_keypair *keypair);
 
 bool wireguard_base64_decode(const char *str, uint8_t *out, size_t *outlen);
-bool wireguard_base64_encode(const uint8_t *in, size_t inlen, char *out, size_t *outlen);
 
 
 #endif /* _WIREGUARD_H_ */

@@ -171,14 +171,6 @@ static void drain_replies(microlink_t *ml, int sock, struct nc_probe *probes, in
     }
 }
 
-uint16_t ml_netcheck_pick_best_derp(microlink_t *ml) {
-    if (!ml || ml->derp_region_count == 0) return 0;
-    /* Slots past the map are cleared here; the measured ones are written only once the
-     * probes are done, as before, so readers never see a half-made snapshot. */
-    for (int i = ml->derp_region_count; i < ML_MAX_DERP_REGIONS; i++) ml->derp_rtt_ms[i] = 0;
-    return ml_netcheck_pick_best_in(ml, ml->derp_regions, ml->derp_region_count, ml->derp_rtt_ms);
-}
-
 /* esphome-tailcat: the same measurement over any region list (Tailcat's map). rtt_ms, when
  * not NULL, gets one entry per region as ml->derp_rtt_ms does. */
 uint16_t ml_netcheck_pick_best_in(microlink_t *ml, const ml_derp_region_t *regions_in, int region_count,
@@ -366,4 +358,110 @@ uint16_t ml_netcheck_pick_best_in(microlink_t *ml, const ml_derp_region_t *regio
                  (unsigned long)((esp_timer_get_time() - started) / 1000));
     }
     return best_region;
+}
+
+/* esphome-tailcat: the netcheck override. Measures the tailnet's DERP regions after each
+ * DERPMap and makes the fastest usable one the home region, then keeps it unless another
+ * is clearly faster (ml_netcheck_keep_current). A region set in config wins, and with the
+ * override off nothing is measured. */
+/* Put the relay back on the picked region. True when it had moved (the control plane then
+ * needs the PreferredDERP again). */
+static bool netcheck_hold_home(microlink_t *ml, uint16_t region) {
+    if (ml->derp_home_region == region) return false;
+    ESP_LOGI(TAG, "Home DERP region %u -> %u (kept from the latency check)", ml->derp_home_region, region);
+    ml->derp_home_region = region;
+    if (ml->derp.connected) xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
+    return true;
+}
+
+bool ml_netcheck_apply(microlink_t *ml) {
+    if (!ml->config.netcheck_override_enabled || ml->config.preferred_derp_region ||
+        ml->derp_region_count == 0) {
+        return false;
+    }
+    /* The control plane re-sends the DERPMap; an unchanged map within half an hour reuses
+     * the last measurement, since the sweep holds the coord task for a few seconds. */
+    uint32_t fp = 2166136261u;
+    for (int r = 0; r < ml->derp_region_count; r++) {
+        const ml_derp_region_t *reg = &ml->derp_regions[r];
+        fp = (fp ^ reg->region_id) * 16777619u;
+        fp = (fp ^ (reg->avoid ? 1u : 0u)) * 16777619u;
+        for (int j = 0; j < reg->node_count; j++) {
+            for (const char *c = reg->nodes[j].hostname; *c; c++) fp = (fp ^ (uint8_t)*c) * 16777619u;
+            fp = (fp ^ 0xFFu) * 16777619u;
+            fp = (fp ^ reg->nodes[j].stun_port) * 16777619u;
+            fp = (fp ^ reg->nodes[j].derp_port) * 16777619u;
+            fp = (fp ^ (reg->nodes[j].stun_only ? 1u : 0u)) * 16777619u;
+        }
+    }
+    uint64_t now_ms = ml_get_time_ms();
+    uint16_t measured;
+    if (ml->derp_region_count == 1) {
+        measured = ml_netcheck_region_can_be_home(&ml->derp_regions[0]) ? ml->derp_regions[0].region_id : 0;
+    } else if (ml->netcheck_done_ms != 0 && fp == ml->netcheck_map_fp &&
+               now_ms - ml->netcheck_done_ms < 30 * 60 * 1000ULL) {
+        measured = ml->netcheck_best;
+    } else {
+        measured = ml_netcheck_pick_best_in(ml, ml->derp_regions, ml->derp_region_count, ml->derp_rtt_ms);
+        if (measured != 0) {   /* 0 = nothing answered or stopping: measure again next time */
+            ml->netcheck_map_fp = fp;
+            ml->netcheck_done_ms = now_ms;
+            ml->netcheck_best = measured;
+        }
+    }
+    if (measured == 0) {
+        /* Nothing answered: keep the pick while the map still offers it as a home region. */
+        for (int r = 0; ml->netcheck_region && r < ml->derp_region_count; r++) {
+            if (ml->derp_regions[r].region_id == ml->netcheck_region &&
+                ml_netcheck_region_can_be_home(&ml->derp_regions[r])) {
+                return netcheck_hold_home(ml, ml->netcheck_region);
+            }
+        }
+        if (ml->netcheck_region) {
+            ESP_LOGW(TAG, "Home region %u has left the map and nothing answered: back to the default",
+                     ml->netcheck_region);
+            ml->netcheck_region = 0;
+            ml->derp_home_region = ML_DERP_REGION;
+            if (ml->derp.connected) xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
+            return true;
+        }
+        return false;
+    }
+
+    uint16_t cur = ml->netcheck_region;
+    if (cur == measured) {
+        /* The server's HomeDERP echo may have moved derp_home_region back since the pick:
+         * keep the relay on the picked region. */
+        return netcheck_hold_home(ml, cur);
+    }
+    if (cur != 0) {
+        uint16_t cur_rtt = 0, best_rtt = 0;
+        bool cur_in_map = false, cur_usable = false;
+        for (int r = 0; r < ml->derp_region_count; r++) {
+            if (ml->derp_regions[r].region_id == measured) best_rtt = ml->derp_rtt_ms[r];
+            if (ml->derp_regions[r].region_id == cur) {
+                cur_rtt = ml->derp_rtt_ms[r];
+                cur_in_map = true;
+                cur_usable = ml_netcheck_region_can_be_home(&ml->derp_regions[r]);
+            }
+        }
+        /* A region dropped from the map, marked Avoid or made STUN-only is left whatever
+         * its latency. */
+        bool cur_reachable = cur_in_map && cur_usable && cur_rtt > 0;
+        if (ml_netcheck_keep_current(cur_rtt, best_rtt, cur_reachable,
+                                     ml->config.netcheck_override_threshold_ms)) {
+            ESP_LOGI(TAG, "Region %u (%ums) is faster than home %u (%ums), not by enough: staying",
+                     measured, best_rtt, cur, cur_rtt);
+            return netcheck_hold_home(ml, cur);
+        }
+    }
+    ESP_LOGI(TAG, "Home DERP region %u -> %u (fastest)", ml->derp_home_region, measured);
+    ml->netcheck_region = measured;
+    bool relay_moves = ml->derp_home_region != measured;
+    ml->derp_home_region = measured;
+    if (relay_moves && ml->derp.connected) {
+        /* The home relay is where peers send to us: follow the new region now. */
+        xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
+    }
+    return true;
 }

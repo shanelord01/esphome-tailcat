@@ -397,8 +397,7 @@ static void tc_map_task(void *arg) {
 done:
     free(regions);
     __atomic_store_n(&tc->map_running, false, __ATOMIC_SEQ_CST);
-    ml_task_exiting(ml);
-    vTaskDelete(NULL);
+    ml_task_exit(ml, ML_TASK_BIT_TC_MAP);
 }
 
 /* Starts the map task unless one runs or the instance is stopping. Any task. */
@@ -413,16 +412,16 @@ static void tc_spawn_map_task(microlink_t *ml) {
     /* Counted before the shutdown check and before it exists, so a microlink_stop that has
      * begun either sees it counted and waits, or this sees the shutdown bit and backs out.
      * (A caller racing destroy itself is outside the API: stop the instance first.) */
-    __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
+    __atomic_fetch_or(&ml->tasks_alive, ML_TASK_BIT_TC_MAP, __ATOMIC_SEQ_CST);
     if (xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST) {
         /* tc last touched before the count drops: a stop may free it right after. */
         __atomic_store_n(&tc->map_running, false, __ATOMIC_SEQ_CST);
-        ml_task_exiting(ml);
+        __atomic_fetch_and(&ml->tasks_alive, ~ML_TASK_BIT_TC_MAP, __ATOMIC_SEQ_CST);
         return;
     }
     if (xTaskCreate(tc_map_task, "ml_tc_map", TC_MAP_TASK_STACK, ml, 3, NULL) != pdPASS) {
         __atomic_store_n(&tc->map_running, false, __ATOMIC_SEQ_CST);
-        ml_task_exiting(ml);
+        __atomic_fetch_and(&ml->tasks_alive, ~ML_TASK_BIT_TC_MAP, __ATOMIC_SEQ_CST);
         ESP_LOGW(TAG, "Tailcat map task not started (out of memory)");
     }
 }

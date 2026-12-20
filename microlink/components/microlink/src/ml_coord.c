@@ -21,10 +21,9 @@
  *            tailscale/control/controlclient/direct.go
  */
 
-#include <ctype.h>
 #include "microlink_internal.h"
-#include "ml_json_slices.h"
-#include "ml_x25519.h"
+#include "ml_filter.h"
+#include "x25519.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_random.h"
@@ -32,168 +31,20 @@
 #include "cJSON.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
-#include "lwip/netif.h"
+#include "lwip/ip6_addr.h"
 #include "mbedtls/base64.h"
 #include "mbedtls/platform_util.h"
-#include "esp_tls.h"
+#include "esp_http_client.h"   /* esphome-tailcat: control plane Noise key */
 #include "esp_crt_bundle.h"
 #include <string.h>
 #include <errno.h>
 
 static const char *TAG = "ml_coord";
 
-/* esphome-tailcat fix: cJSON parses nested arrays and objects by recursion, up to 1000 deep
- * by default. Control messages come from the network and this task's stack is 12 KB, so a
- * deeply nested message rebooted the device. Real messages nest under 10 deep. */
-#define ML_JSON_MAX_DEPTH 32
-
-static cJSON *json_parse_bounded(const char *text) {
-    if (!text) return NULL;
-    int depth = 0;
-    bool in_str = false, esc = false;
-    for (const char *c = text; *c; c++) {
-        if (in_str) {
-            if (esc) esc = false;
-            else if (*c == '\\') esc = true;
-            else if (*c == '"') in_str = false;
-        } else if (*c == '"') {
-            in_str = true;
-        } else if (*c == '{' || *c == '[') {
-            if (++depth > ML_JSON_MAX_DEPTH) {
-                ESP_LOGW(TAG, "JSON nested more than %d deep, dropped", ML_JSON_MAX_DEPTH);
-                return NULL;
-            }
-        } else if (*c == '}' || *c == ']') {
-            if (depth > 0) depth--;
-        }
-    }
-    return cJSON_Parse(text);
-}
-
-/* A failed control-plane buffer allocation used to be silent: ml_psram_malloc()
- * returns NULL, the caller returns -1 and the state machine only logs
- * "MapRequest failed, will retry" - indistinguishable from a network failure,
- * except that it fires within a millisecond of the send. Real case (#45): a
- * 2 MB-PSRAM board sharing PSRAM with an audio pipeline could never fit the
- * two 512 KB MapResponse buffers and looped on that message forever. Say what
- * was asked for and what is actually free, and name the knob.
- * Kept under ~200 characters: ESPHome truncates log lines from non-main
- * tasks at 255 characters (task_log_buffer MAX_TEXT_SIZE), and this one is
- * logged from the coord task. */
-/* A receive buffer could not be allocated and the control session has to be
- * dropped because of it. Set and read on the coord task only; COORD_RECONNECTING
- * turns it into ml->ctrl_nomem_streak (#90). */
-static bool s_alloc_failed;
-
-static void log_alloc_failure(const char *what, size_t size)
-{
-    s_alloc_failed = true;   /* every caller gives the session up */
-    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0) {
-        /* No PSRAM: there is no buffer size to lower and no PSRAM to free. */
-        ESP_LOGE(TAG, "%s: cannot allocate %u KB - internal free %u KB (largest block %u KB). "
-                      "No PSRAM: the tailnet map does not fit the free internal RAM right now",
-                 what, (unsigned)((size + 1023) / 1024),
-                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
-                 (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
-        return;
-    }
-    ESP_LOGE(TAG, "%s: cannot allocate %u KB - PSRAM free %u KB (largest %u KB), "
-                  "internal free %u KB (largest %u KB). Lower netmap_buffer_kb "
-                  "(Kconfig: ML_H2/JSON_BUFFER_SIZE_KB) or free PSRAM",
-             what, (unsigned)((size + 1023) / 1024),
-             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
-             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024),
-             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
-             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
-}
-
-/* #48: no-PSRAM ("small RAM") mode. On a board with PSRAM every control-plane
- * buffer keeps its fixed, Kconfig-sized allocation exactly as before. On a
- * chip without PSRAM those sizes do not exist in internal RAM (an ESP32-C3
- * has ~50 KB free at the first netmap fetch), so the receive buffers are sized
- * from what actually arrives instead. The ideas - decrypt straight into the
- * accumulator, compact the HTTP/2 DATA in place, size buffers from the wire -
- * follow the reference patch gbertsch shared in #48. */
-static bool ml_small_ram(void)
-{
-    static int8_t cached = -1;
-    if (cached < 0) cached = (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0) ? 1 : 0;
-    return cached == 1;
-}
-
-/* noise_recv_into(): the 3-byte Noise header was consumed but the frame was
- * not (no room / no memory). The byte stream is no longer aligned, so the
- * session must be closed - this must never be mistaken for "no data yet". */
-#define ML_NOISE_RECV_DESYNC  (-2)
-
-/* realloc that keeps a buffer in PSRAM when there is any, default heap otherwise. */
-static void *ml_realloc_prefer_psram(void *ptr, size_t size)
-{
-    return heap_caps_realloc_prefer(ptr, size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
-}
-
-/* Pin a freshly-created BSD socket to the upstream (STA) netif via
- * SO_BINDTODEVICE (lwIP -> tcp_bind_netif), so the ESP's OWN control-plane /
- * DERP TCP always egresses the physical uplink and is immune to the
- * exit-node netif_default flip (which would otherwise blackhole these
- * self-origin sessions: coord_recv errno 113 EHOSTUNREACH, DERP TLS write
- * -0x004e MBEDTLS_ERR_NET_SEND_FAILED). Mirrors tailscale Go's bindToDevice
- * for the control + DERP dialers, and the existing WG-UDP udp_bind_netif pin.
- * No-op when no upstream is pinned (exit-node off -> netif_default == STA
- * already). A bind error is non-fatal: it just leaves the prior routing. */
-void ml_bind_sock_to_upstream(microlink_t *ml, int fd)
-{
-    if (!ml || fd < 0 || !ml->upstream_netif) return;
-    struct netif *up = (struct netif *)ml->upstream_netif;
-    if (!netif_is_up(up) || !netif_is_link_up(up)) return;
-    struct ifreq ifr = {0};
-    netif_index_to_name(netif_get_index(up), ifr.ifr_name);
-    if (ml_setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, &ifr, sizeof(ifr)) == 0) {
-        ESP_LOGI(TAG, "self-origin sock %d pinned to upstream %s", fd, ifr.ifr_name);
-    } else {
-        ESP_LOGW(TAG, "SO_BINDTODEVICE(%s) on sock %d failed: errno %d",
-                 ifr.ifr_name, fd, errno);
-    }
-}
-
 /* Effective control plane host: NVS override or compiled default */
 #define CTRL_HOST(ml) ((ml)->ctrl_host[0] ? (ml)->ctrl_host : ML_CTRL_HOST)
-
-/* Value for HTTP "Host:" / HTTP/2 ":authority" headers: the parsed bare host
- * (plus ":port" iff non-default), filled by do_tcp_connect. Falls back to the
- * compiled default before the first connect. Never the raw ctrl_host URL —
- * that may still carry a scheme prefix ("https://...") which is invalid in a
- * Host header. */
-#define CTRL_HOST_HDR(ml) ((ml)->ctrl_host_hdr[0] ? (ml)->ctrl_host_hdr : ML_CTRL_HOST)
-
-/* Build a JSON string array from ml->advertise_routes (newline-separated
- * CIDR list, e.g. "192.168.4.0/24\n192.168.1.0/24"). Empty / NULL input
- * yields an empty array, which the caller may choose to omit from the
- * Hostinfo object so the wire format matches stock tailscaled.
- * Whitespace and blank lines are trimmed. Caller takes ownership. */
-static cJSON *build_routable_ips_array(const char *routes)
-{
-    cJSON *arr = cJSON_CreateArray();
-    if (!arr || !routes) return arr;
-    /* strtok_r needs a writable copy. */
-    char buf[256];
-    strncpy(buf, routes, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
-    char *saveptr = NULL;
-    for (char *line = strtok_r(buf, "\r\n", &saveptr); line;
-         line = strtok_r(NULL, "\r\n", &saveptr)) {
-        while (*line == ' ' || *line == '\t') line++;
-        char *end = line + strlen(line);
-        while (end > line && (end[-1] == ' ' || end[-1] == '\t')) end--;
-        *end = '\0';
-        if (*line) cJSON_AddItemToArray(arr, cJSON_CreateString(line));
-    }
-    return arr;
-}
-
-/* NodeKeyChallenge from EarlyNoise (stored between handshake and register) */
-static uint8_t s_node_key_challenge[32] = {0};
-static bool s_has_node_key_challenge = false;
+/* esphome-tailcat: Host / :authority, with config.ctrl_port when it is not the default. */
+#define CTRL_AUTHORITY(ml) ((ml)->ctrl_authority[0] ? (ml)->ctrl_authority : CTRL_HOST(ml))
 
 /* Coordination state machine */
 typedef enum {
@@ -222,468 +73,157 @@ static void bytes_to_hex(const uint8_t *bytes, size_t len, char *hex) {
     hex[len * 2] = '\0';
 }
 
-static void self_node_expiry(microlink_t *ml, cJSON *resp, cJSON *node);
-static void check_key_expired(microlink_t *ml, bool expired_flag);
-
-static int hex_nybble(char c);   /* defined with the key-rotation helpers below */
-
-/* Decode exactly one 32-byte key from 64 hex chars. Returns 32, or -1 with the
- * destination untouched: a short or malformed key used to leave a half-decoded
- * buffer behind (sscanf stopped early), which then went into peer comparisons.
- * Ported from the Csontikka/microlink fork (9e07d8f). */
-static int hex_to_bytes(const char *hex, uint8_t *bytes, size_t length) {
-    if (!hex || !bytes || length != 32 || strlen(hex) != 64) return -1;
-    uint8_t decoded[32];
-    for (size_t i = 0; i < 32; ++i) {
-        int hi = hex_nybble(hex[i * 2]);
-        int lo = hex_nybble(hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0) return -1;
-        decoded[i] = (uint8_t)((hi << 4) | lo);
-    }
-    memcpy(bytes, decoded, sizeof(decoded));
-    return 32;
+/* Decimal string for a 64-bit value: newlib-nano printf (CONFIG_NEWLIB_NANO_FORMAT)
+ * has no %lld, and tailcfg NodeIDs do not fit in 32 bits. buf: >= 21 bytes. */
+static const char *i64_to_str(char *buf, int64_t v) {
+    char tmp[20];
+    int n = 0;
+    uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+    do {
+        tmp[n++] = (char)('0' + (int)(u % 10));
+        u /= 10;
+    } while (u);
+    char *o = buf;
+    if (v < 0) *o++ = '-';
+    while (n) *o++ = tmp[--n];
+    *o = '\0';
+    return buf;
 }
 
-/* ============================================================================
- * Control-plane URL parsing + Noise server key fetch (Headscale / custom)
- *
- * Custom control planes (Headscale / Ionscale / dev coordinators) are set via
- * login_server as "host", "host:port", "http://host[:port]" or
- * "https://host[:port]".  The Tailscale SaaS default needs neither parsing
- * (bare compiled-in host, port 80) nor a key fetch (hardcoded server key).
- * ========================================================================== */
-
-/* Parse "[http[s]://]host[:port]" into bare host and decimal port string.
- * esphome-tailcat: a bare host is https, like https:// (was plain http). Over plain http the
- * control server's Noise key is fetched unauthenticated, so anyone on the path could stand in
- * for the server and receive the auth key. http:// still works, with a warning.
- * Default port is "80" for http:// and "443" for https:// and bare hosts.
- * If use_tls_out is non-NULL it is set to false for http:// and true otherwise.
- * Returns 0 on success, -1 on error. */
-static int parse_host_port(const char *in,
-                           char *host_out, size_t host_sz,
-                           char *port_out, size_t port_sz,
-                           bool *use_tls_out) {
-    if (!in || !host_out || !port_out || host_sz == 0 || port_sz == 0) return -1;
-
-    /* Reset the TLS flag up front so the outcome never depends on the
-     * caller's prior state (a stale true from an earlier https:// parse). */
-    if (use_tls_out) *use_tls_out = false;
-
-    const char *p = in;
-    const char *default_port = "443";
-    if (use_tls_out) *use_tls_out = true;
-
-    /* Strip scheme */
-    if (strncasecmp(p, "http://", 7) == 0) {
-        p += 7;
-        default_port = "80";
-        if (use_tls_out) *use_tls_out = false;
-        static bool warned;   /* once per boot: this runs on every connect attempt */
-        if (!warned) ESP_LOGW(TAG, "login_server '%s' is plain http: the control server's key is not "
-                      "authenticated, and anyone on the network path can take the auth key. "
-                      "Use https://.", in);
-        warned = true;
-    } else if (strncasecmp(p, "https://", 8) == 0) {
-        p += 8;
-    }
-
-    /* Find ':' for port separator, stop at '/' (path) or end */
-    const char *colon = NULL;
-    const char *slash = NULL;
-    for (const char *q = p; *q; q++) {
-        if (*q == ':' && !colon) colon = q;
-        if (*q == '/') { slash = q; break; }
-    }
-
-    const char *host_end = slash ? slash : (p + strlen(p));
-    if (colon && colon < host_end) host_end = colon;
-
-    size_t host_len = (size_t)(host_end - p);
-    if (host_len == 0 || host_len >= host_sz) {
-        ESP_LOGE(TAG, "parse_host_port: host too long or empty in '%s'", in);
-        return -1;
-    }
-    memcpy(host_out, p, host_len);
-    host_out[host_len] = '\0';
-
-    /* Port */
-    if (colon && colon < (slash ? slash : (p + strlen(p)))) {
-        const char *port_start = colon + 1;
-        const char *port_end = slash ? slash : (port_start + strlen(port_start));
-        size_t port_len = (size_t)(port_end - port_start);
-        if (port_len == 0 || port_len >= port_sz) {
-            ESP_LOGE(TAG, "parse_host_port: port too long or empty in '%s'", in);
-            return -1;
-        }
-        memcpy(port_out, port_start, port_len);
-        port_out[port_len] = '\0';
-        /* Validate digits */
-        for (size_t i = 0; i < port_len; i++) {
-            if (port_out[i] < '0' || port_out[i] > '9') {
-                ESP_LOGE(TAG, "parse_host_port: non-numeric port in '%s'", in);
-                return -1;
-            }
-        }
-    } else {
-        strncpy(port_out, default_port, port_sz - 1);
-        port_out[port_sz - 1] = '\0';
-    }
-    return 0;
-}
-
-/* Decode one hex char; returns 0-15 or -1. */
-static int hex_nybble(char c) {
+static int hex_nibble(char c) {
     if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
 }
 
-/* Hex-decode exactly 64 chars into 32 bytes. Returns 0 on success. */
-static int hex_to_bytes32(const char *hex, uint8_t out[32]) {
-    for (int i = 0; i < 32; i++) {
-        int hi = hex_nybble(hex[i * 2]);
-        int lo = hex_nybble(hex[i * 2 + 1]);
+/* Runs for every node and disco key in a netmap, so no sscanf per byte. */
+static int hex_to_bytes(const char *hex, uint8_t *bytes, size_t max_len) {
+    size_t hex_len = strlen(hex);
+    if (hex_len % 2 != 0 || hex_len / 2 > max_len) return -1;
+    for (size_t i = 0; i < hex_len / 2; i++) {
+        int hi = hex_nibble(hex[i * 2]);
+        int lo = hex_nibble(hex[i * 2 + 1]);
         if (hi < 0 || lo < 0) return -1;
-        out[i] = (uint8_t)((hi << 4) | lo);
+        bytes[i] = (uint8_t)((hi << 4) | lo);
     }
-    return 0;
+    return hex_len / 2;
 }
 
-/* Parse the /key?v=<ML_CTRL_PROTOCOL_VER> HTTP response (already NUL-terminated).
- * Skips HTTP headers, handles chunked transfer encoding, decodes the JSON
- * "publicKey":"mkey:<64 hex>" field, and hex-decodes the 32-byte Noise pubkey
- * into pubkey_out.  Returns 0 on success, -1 on parse/decode error. */
-static int parse_pubkey_response(const char *resp, uint8_t pubkey_out[32]) {
-    /* Find header/body boundary */
-    const char *body = strstr(resp, "\r\n\r\n");
-    if (!body) {
-        ESP_LOGE(TAG, "fetch_server_pubkey: no header terminator in response");
-        return -1;
-    }
-    body += 4;
-
-    /* Handle chunked transfer encoding: skip the first hex length line. */
-    if (strstr(resp, "Transfer-Encoding: chunked") ||
-        strstr(resp, "transfer-encoding: chunked") ||
-        strstr(resp, "TRANSFER-ENCODING: CHUNKED")) {
-        const char *chunk_end = strstr(body, "\r\n");
-        if (!chunk_end) {
-            ESP_LOGE(TAG, "fetch_server_pubkey: chunked body malformed");
-            return -1;
+/* esphome-tailcat: cJSON parses recursively, one stack frame per nesting level. Control
+ * plane JSON is shallow, so anything nested deeper than this is refused before it can
+ * run the coord task's stack out. */
+#define ML_JSON_MAX_DEPTH 32
+static cJSON *json_parse_bounded_len(const char *text, size_t len) {
+    if (!text) return NULL;
+    int depth = 0;
+    bool in_str = false, esc = false;
+    for (size_t i = 0; i < len; i++) {
+        char c = text[i];
+        if (in_str) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') in_str = false;
+        } else if (c == '"') {
+            in_str = true;
+        } else if (c == '{' || c == '[') {
+            if (++depth > ML_JSON_MAX_DEPTH) {
+                ESP_LOGW(TAG, "JSON nested more than %d deep, dropped", ML_JSON_MAX_DEPTH);
+                return NULL;
+            }
+        } else if (c == '}' || c == ']') {
+            if (depth > 0) depth--;
         }
-        body = chunk_end + 2;
     }
-
-    /* Parse JSON: {"legacyPublicKey":"mkey:...","publicKey":"mkey:<64 hex>"} */
-    cJSON *root = json_parse_bounded(body);
-    if (!root) {
-        ESP_LOGE(TAG, "fetch_server_pubkey: JSON parse failed; body='%s'", body);
-        return -1;
-    }
-    cJSON *pk = cJSON_GetObjectItem(root, "publicKey");
-    if (!cJSON_IsString(pk) || !pk->valuestring) {
-        ESP_LOGE(TAG, "fetch_server_pubkey: no publicKey field in JSON");
-        cJSON_Delete(root);
-        return -1;
-    }
-    const char *s = pk->valuestring;
-    /* Strip "mkey:" prefix if present */
-    if (strncmp(s, "mkey:", 5) == 0) s += 5;
-    if (strlen(s) != 64) {
-        ESP_LOGE(TAG, "fetch_server_pubkey: publicKey wrong length (%d, want 64)", (int)strlen(s));
-        cJSON_Delete(root);
-        return -1;
-    }
-    if (hex_to_bytes32(s, pubkey_out) != 0) {
-        ESP_LOGE(TAG, "fetch_server_pubkey: hex decode failed");
-        cJSON_Delete(root);
-        return -1;
-    }
-    cJSON_Delete(root);
-    return 0;
+    return cJSON_ParseWithLength(text, len);
 }
+#define json_parse_bounded(text) ((text) ? json_parse_bounded_len((text), strlen(text) + 1) : NULL)
 
-/* Open a short-lived connection to host:port (plain TCP or TLS per
- * ml->use_tls), GET /key?v=<ML_CTRL_PROTOCOL_VER>, parse the JSON body, extract publicKey,
- * hex-decode into ml->ctrl_noise_pubkey.  Returns 0 on success, -1 on any
- * failure.  Closes its own socket / destroys its own transient TLS handle. */
-static int fetch_server_pubkey(microlink_t *ml, const char *host, const char *port) {
-    /* ------------------------------------------------------------------ */
-    /* TLS branch: use esp_tls for a short-lived, transient connection.    */
-    /* The handle is local — never stored in ml.                           */
-    /* ------------------------------------------------------------------ */
-    if (ml->use_tls) {
-        ESP_LOGI(TAG, "Fetching Noise server pubkey from https://%s:%s/key?v=%d", host, port,
-                 ML_CTRL_PROTOCOL_VER);
-
-        const esp_tls_cfg_t cfg = {
-            .crt_bundle_attach = esp_crt_bundle_attach,
-            .timeout_ms        = 10000,
-            .non_block         = false,
-        };
-        esp_tls_t *tls = esp_tls_init();
-        if (!tls) {
-            ESP_LOGE(TAG, "fetch_server_pubkey: esp_tls_init failed");
-            return -1;
-        }
-        int port_i = atoi(port);
-        int rc_tls = esp_tls_conn_new_sync(host, (int)strlen(host), port_i, &cfg, tls);
-        if (rc_tls != 1) {
-            ESP_LOGE(TAG, "fetch_server_pubkey: TLS handshake failed (rc=%d)", rc_tls);
-            esp_tls_conn_destroy(tls);
-            return -1;
-        }
-
-        /* Build the HTTP GET request; use ctrl_host_hdr for the Host header
-         * (matches what the coord connection uses), falling back to host. */
-        const char *host_hdr = (ml->ctrl_host_hdr[0]) ? ml->ctrl_host_hdr : host;
-        char req[256];
-        /* The capability version on /key must be the same one every other
-         * request carries (ML_CTRL_PROTOCOL_VER) -- tailscaled sends its
-         * CurrentCapabilityVersion here too. It was a hardcoded 88 (Tailscale
-         * 1.62) while the MapRequest already said 131; Headscale >= 0.29
-         * drops the minimum supported version above 88 and answers
-         * "unsupported client version" (HTTP 400), so registration died at
-         * the very first step. SaaS accepted both. */
-        int req_len = snprintf(req, sizeof(req),
-            "GET /key?v=%d HTTP/1.1\r\n"
-            "Host: %s\r\n"
-            "User-Agent: microlink\r\n"
-            "Connection: close\r\n"
-            "\r\n",
-            ML_CTRL_PROTOCOL_VER, host_hdr);
-        if (req_len <= 0 || req_len >= (int)sizeof(req)) {
-            ESP_LOGE(TAG, "fetch_server_pubkey: request snprintf overflow");
-            esp_tls_conn_destroy(tls);
-            return -1;
-        }
-
-        if ((ssize_t)esp_tls_conn_write(tls, req, req_len) != (ssize_t)req_len) {
-            ESP_LOGE(TAG, "fetch_server_pubkey: TLS write failed");
-            esp_tls_conn_destroy(tls);
-            return -1;
-        }
-
-        /* Drain the full response (server closes after body). */
-        char resp[2048];
-        int total = 0;
-        while (total < (int)sizeof(resp) - 1) {
-            ssize_t n = esp_tls_conn_read(tls, (unsigned char *)resp + total,
-                                          sizeof(resp) - 1 - total);
-            if (n <= 0) break;
-            total += (int)n;
-        }
-        esp_tls_conn_destroy(tls);
-
-        if (total <= 0) {
-            ESP_LOGE(TAG, "fetch_server_pubkey: empty TLS response");
-            return -1;
-        }
-        resp[total] = '\0';
-
-        if (parse_pubkey_response(resp, ml->ctrl_noise_pubkey) != 0) {
-            return -1;
-        }
-        ml->ctrl_noise_pubkey_valid = true;
-        ESP_LOGI(TAG, "Fetched Noise server pubkey (TLS): %02x%02x%02x%02x...%02x%02x",
-                 ml->ctrl_noise_pubkey[0], ml->ctrl_noise_pubkey[1],
-                 ml->ctrl_noise_pubkey[2], ml->ctrl_noise_pubkey[3],
-                 ml->ctrl_noise_pubkey[30], ml->ctrl_noise_pubkey[31]);
-        return 0;
-    }
-
-    /* ------------------------------------------------------------------ */
-    /* Plain-HTTP branch.                                                  */
-    /* ------------------------------------------------------------------ */
-    int sock = -1;
-    struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
-    struct addrinfo *res = NULL;
-    int rc = -1;
-
-    ESP_LOGI(TAG, "Fetching Noise server pubkey from http://%s:%s/key?v=%d", host, port,
-             ML_CTRL_PROTOCOL_VER);
-
-    if (ml_getaddrinfo(host, port, &hints, &res) != 0 || !res) {
-        ESP_LOGE(TAG, "fetch_server_pubkey: DNS resolve failed for %s", host);
-        goto out;
-    }
-
-    sock = ml_socket(res->ai_family, SOCK_STREAM, IPPROTO_TCP);
-    if (sock < 0) {
-        ESP_LOGE(TAG, "fetch_server_pubkey: socket() failed");
-        goto out;
-    }
-
-    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
-    ml_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ml_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    /* Keep the key fetch off the exit-node tunnel, like the coord socket. */
-    ml_bind_sock_to_upstream(ml, sock);
-
-    if (ml_connect(sock, res->ai_addr, res->ai_addrlen) < 0) {
-        ESP_LOGE(TAG, "fetch_server_pubkey: connect() failed: errno=%d", errno);
-        goto out;
-    }
-
-    char req[256];
-    int req_len = snprintf(req, sizeof(req),
-        "GET /key?v=%d HTTP/1.1\r\n"
-        "Host: %s\r\n"
-        "User-Agent: microlink\r\n"
-        "Connection: close\r\n"
-        "\r\n",
-        ML_CTRL_PROTOCOL_VER, (ml->ctrl_host_hdr[0]) ? ml->ctrl_host_hdr : host);
-    if (req_len <= 0 || req_len >= (int)sizeof(req)) goto out;
-
-    if (ml_send(sock, (uint8_t *)req, req_len, 0) != req_len) {
-        ESP_LOGE(TAG, "fetch_server_pubkey: send failed");
-        goto out;
-    }
-
-    /* Read full response (headers + body).  Response is small (~200 bytes). */
-    char resp[2048];
-    int total = 0;
-    while (total < (int)sizeof(resp) - 1) {
-        int n = ml_recv(sock, (uint8_t *)resp + total, sizeof(resp) - 1 - total, 0);
-        if (n <= 0) break;
-        total += n;
-    }
-    if (total <= 0) {
-        ESP_LOGE(TAG, "fetch_server_pubkey: empty HTTP response");
-        goto out;
-    }
-    resp[total] = '\0';
-
-    if (parse_pubkey_response(resp, ml->ctrl_noise_pubkey) != 0) {
-        goto out;
-    }
-    ml->ctrl_noise_pubkey_valid = true;
-    ESP_LOGI(TAG, "Fetched Noise server pubkey: %02x%02x%02x%02x...%02x%02x",
-             ml->ctrl_noise_pubkey[0], ml->ctrl_noise_pubkey[1],
-             ml->ctrl_noise_pubkey[2], ml->ctrl_noise_pubkey[3],
-             ml->ctrl_noise_pubkey[30], ml->ctrl_noise_pubkey[31]);
-    rc = 0;
-
-out:
-    if (sock >= 0) ml_close_sock(sock);
-    if (res) ml_freeaddrinfo(res);
-    return rc;
-}
-
-/* ============================================================================
- * TLS-aware connection helpers for the coord connection
- *
- * When login_server is https:// the coord connection lives inside an esp_tls
- * handle (ml->coord_tls) and ml->coord_sock is -1; otherwise it is the plain
- * BSD socket ml->coord_sock. These four helpers are the single dispatch
- * point so the rest of this file never needs to branch on ml->use_tls.
- * ========================================================================== */
-
-/* TLS-aware send: dispatches to esp_tls when ml->use_tls is set, else to
- * the raw socket via ml_send. Returns bytes written on success, -1 on
- * error. Mirrors ml_send's contract (including errno) so callers don't
- * need to know which transport is underneath. */
-static int ml_conn_write(microlink_t *ml, const uint8_t *buf, size_t len) {
-    if (ml->use_tls) {
-        ssize_t n = esp_tls_conn_write(ml->coord_tls, buf, len);
-        if (n == ESP_TLS_ERR_SSL_WANT_READ || n == ESP_TLS_ERR_SSL_WANT_WRITE) {
-            /* Transient: retryable exactly like a plain-socket send timeout. */
-            errno = EWOULDBLOCK;
-            return -1;
-        }
-        if (n < 0) {
-            ESP_LOGE(TAG, "ml_conn_write: esp_tls_conn_write failed: %d", (int)n);
-            errno = EIO;
-            return -1;
-        }
-        return (int)n;
-    }
-    return ml_send(ml->coord_sock, buf, len, 0);
-}
-
-/* TLS-aware recv: mirror of ml_conn_write. Returns bytes read, 0 on orderly
- * close, -1 on error with errno set. esp_tls reports both "no data yet"
- * (WANT_READ/WANT_WRITE — e.g. an SO_RCVTIMEO timeout on the underlying fd
- * surfaces as WANT_READ) and hard errors as negative returns WITHOUT setting
- * errno, but our callers (coord_recv, noise_recv) key their EAGAIN retry
- * loops off errno — so map the transient cases to EWOULDBLOCK and hard
- * failures to EIO to keep those retry loops deterministic under TLS. */
-static int ml_conn_read(microlink_t *ml, uint8_t *buf, size_t len) {
-    if (ml->use_tls) {
-        ssize_t n = esp_tls_conn_read(ml->coord_tls, buf, len);
-        if (n == ESP_TLS_ERR_SSL_WANT_READ || n == ESP_TLS_ERR_SSL_WANT_WRITE) {
-            errno = EWOULDBLOCK;
-            return -1;
-        }
-        if (n < 0) {
-            errno = EIO;
-            return -1;
-        }
-        return (int)n;
-    }
-    return ml_recv(ml->coord_sock, buf, len, 0);
-}
-
-/* Return the underlying socket fd suitable for setsockopt / FD_SET / select.
- * When use_tls is set, this is the fd esp_tls is sitting on top of; otherwise
- * it's ml->coord_sock directly. Returns -1 if no fd is currently available
- * (e.g. TLS context torn down). Callers must check for -1 before FD_SET. */
-static int ml_conn_sockfd(microlink_t *ml) {
-    if (ml->use_tls) {
-        int fd = -1;
-        if (ml->coord_tls && esp_tls_get_conn_sockfd(ml->coord_tls, &fd) == ESP_OK) {
-            return fd;
-        }
-        return -1;
-    }
-    return ml->coord_sock;
-}
-
-/* Tear down the coordinator connection.  Destroys the TLS handle if one is
- * active, closes the raw socket otherwise.  Idempotent: safe to call when
- * neither is currently held.  After this function returns, ml->coord_tls
- * is NULL and ml->coord_sock is -1. */
-static void ml_conn_close(microlink_t *ml) {
-    if (ml->coord_tls) {
-        esp_tls_conn_destroy(ml->coord_tls);
-        ml->coord_tls = NULL;
-    }
-    if (ml->coord_sock >= 0) {
-        ml_close_sock(ml->coord_sock);
-        ml->coord_sock = -1;
-    }
-
-    /* Drop any partially-received HTTP/2 frame and any partially-assembled
-     * map message. These belong to the session that just ended; carrying them
-     * into the next one prepends stale bytes to its FIRST framed message -
-     * which is the initial full netmap, the most valuable message on the
-     * stream. It would be lost to the length-prefix guard. */
-    ml->h2_acc_len = 0;
-    ml->lp_acc_len = 0;
-    ml->lp_skip = 0;
-    if (ml_small_ram()) {
-        /* #48: without PSRAM these blocks are exactly what the next netmap
-         * fetch needs room for - do not hold them across the reconnect. */
-        free(ml->h2_acc); ml->h2_acc = NULL; ml->h2_acc_cap = 0;
-        free(ml->lp_acc); ml->lp_acc = NULL; ml->lp_acc_cap = 0;
-    }
+/* Decode a 32-byte key. Only an exact 64-digit hex string counts: on any
+ * other input the key is zeroed and false is returned, so a malformed key
+ * is never mistaken for a (rotated) key. */
+static bool parse_key32(const char *hex, uint8_t key[32]) {
+    if (hex_to_bytes(hex, key, 32) == 32) return true;
+    memset(key, 0, 32);
+    return false;
 }
 
 /* ============================================================================
  * TCP I/O helpers for coord socket (owned exclusively by this task)
  * ========================================================================== */
 
+/* SO_RCVTIMEO on the coord socket is never longer than this slice; the
+ * timeout a read should honour is kept in ml->coord_st.rcv_timeout_ms and
+ * coord_raw_recv() repeats the recv until it expires, checking for shutdown
+ * in between. microlink_stop() can shutdown() an lwIP socket to unblock a
+ * read, but not an AT-socket fd, where a 60 s recv outlasted the stop
+ * timeout and left the coord task (and its context) orphaned. */
+#define COORD_RECV_SLICE_MS  1000
+
+/* Set the receive timeout for the coord reads that follow. */
+static void coord_set_rcv_timeout(microlink_t *ml, uint32_t ms) {
+    if (ms == 0) ms = 1;  /* SO_RCVTIMEO 0 would mean "block forever" */
+    ml->coord_st.rcv_timeout_ms = ms;
+    uint32_t slice = ms < COORD_RECV_SLICE_MS ? ms : COORD_RECV_SLICE_MS;
+    struct timeval tv = { .tv_sec = slice / 1000, .tv_usec = (slice % 1000) * 1000 };
+    ml_setsockopt(ml->coord_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+/* Single read from the coord transport (recv() semantics), waiting up to
+ * ml->coord_st.rcv_timeout_ms. With CONFIG_ML_CTRL_TLS the Noise byte stream
+ * runs inside TLS records; timeouts still surface as -1/EAGAIN via the TLS
+ * BIO. Returns -1/ECANCELED once shutdown has been requested. */
+static int coord_raw_recv(microlink_t *ml, uint8_t *buf, size_t len) {
+    uint64_t start_ms = ml_get_time_ms();
+    for (;;) {
+        uint64_t try_ms = ml_get_time_ms();
+#ifdef CONFIG_ML_CTRL_TLS
+        int n = ml_coord_tls_recv(ml, buf, len);
+#else
+        int n = ml_recv(ml->coord_sock, buf, len, 0);
+#endif
+        if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return n;
+        if (ml_shutdown_requested(ml)) {
+            errno = ECANCELED;
+            return -1;
+        }
+        uint64_t now = ml_get_time_ms();
+        if (now - start_ms >= ml->coord_st.rcv_timeout_ms) {
+            errno = EAGAIN;
+            return -1;
+        }
+        if (now - try_ms < 5) {
+            vTaskDelay(pdMS_TO_TICKS(10));  /* recv didn't block: don't spin */
+        }
+    }
+}
+
+/* Close the coord connection (TLS session first, then the socket) */
+static void coord_close_conn(microlink_t *ml) {
+#ifdef CONFIG_ML_CTRL_TLS
+    ml_coord_tls_free(ml);
+#endif
+    if (ml->coord_sock >= 0) {
+        ml_close_sock(ml->coord_sock);
+        ml->coord_sock = -1;
+    }
+}
+
 static int coord_send(microlink_t *ml, const uint8_t *data, size_t len) {
     /* Set send timeout to prevent indefinite blocking (v1 uses MSG_DONTWAIT) */
     struct timeval snd_tv = { .tv_sec = 5, .tv_usec = 0 };
-    ml_setsockopt(ml_conn_sockfd(ml), SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+    ml_setsockopt(ml->coord_sock, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
 
+#ifdef CONFIG_ML_CTRL_TLS
+    if (ml_coord_tls_send(ml, data, len) < 0) {
+        ESP_LOGE(TAG, "coord_send (TLS) failed: len=%d errno=%d", (int)len, errno);
+        return -1;
+    }
+    return 0;
+#else
     size_t sent = 0;
     while (sent < len) {
-        int n = ml_conn_write(ml, data + sent, len - sent);
+        int n = ml_send(ml->coord_sock, data + sent, len - sent, 0);
         if (n <= 0) {
             ESP_LOGE(TAG, "coord_send failed: sent=%d/%d n=%d errno=%d",
                      (int)sent, (int)len, n, errno);
@@ -692,60 +232,91 @@ static int coord_send(microlink_t *ml, const uint8_t *data, size_t len) {
         sent += n;
     }
     return 0;
+#endif
 }
 
-/* A read that stalls after part of a frame has been consumed is given this
- * long by the clock. The receive timeout on the socket is 60 s on the long
- * poll (2 s during the handshake), so a retry counter measured wall time in
- * multiples of that: the old 300 retries were hours, with the coord task
- * (and the 120 s stream watchdog it drives) stuck in here the whole time.
- * Ported from the Csontikka/microlink fork (ee47277). */
-#define ML_COORD_PARTIAL_READ_MS 5000
+/* Limits for finishing a read that has started. They are wall-clock times:
+ * each retry could block for a full receive timeout (2-60 s), so a retry count
+ * gave anything from seconds to hours. STALL bounds the time without any
+ * progress, TOTAL the whole read (a 4 KB Noise frame over the ~450 B/s AT
+ * socket bridge takes ~10 s). A check runs after each recv returns, so a
+ * read can overrun either limit by one receive timeout, and a frame's header
+ * and payload reads have separate budgets. The coord watchdog runs on the
+ * same task and only sees the result once the read returns. */
+#define COORD_RECV_STALL_MS   30000
+#define COORD_RECV_TOTAL_MS   90000
 
-static int coord_recv(microlink_t *ml, uint8_t *buf, size_t len) {
+/* Read exactly len bytes from the coord transport. Returns 0 or -1.
+ *
+ * must_complete=false: if the socket times out before the first byte, this
+ * returns -1 with errno EAGAIN and nothing consumed, so the caller may try
+ * again later. Once a byte has been consumed the read has to finish, or the
+ * Noise frame stream is misaligned for good.
+ * must_complete=true: the caller already consumed something this read
+ * belongs to (a Noise frame header), so even "nothing yet" must finish.
+ *
+ * A read that has to finish waits at most COORD_RECV_STALL_MS without
+ * progress and COORD_RECV_TOTAL_MS in total, and stops on shutdown. Every
+ * such failure is a hard error: errno is never EAGAIN then. */
+static int coord_recv_ex(microlink_t *ml, uint8_t *buf, size_t len, bool must_complete) {
     size_t recvd = 0;
-    int64_t partial_since_us = 0;
+    uint64_t start_ms = ml_get_time_ms();
+    uint64_t progress_ms = start_ms;
     while (recvd < len) {
-        int n = ml_conn_read(ml, buf + recvd, len - recvd);
+        int n = coord_raw_recv(ml, buf + recvd, len - recvd);
         if (n == 0) {
-            /* Orderly close by the server. recv() leaves errno alone here, so
-             * a stale EAGAIN from an earlier timeout read as "no data yet" and
-             * the long-poll kept polling a dead socket until the stream
-             * watchdog gave up (Csontikka/microlink eb63b97). */
-            ESP_LOGW(TAG, "coord_recv: connection closed by the server (recvd %d/%d)", (int)recvd, (int)len);
-            errno = ENOTCONN;
+            /* Orderly close. recv() leaves errno alone here, and a stale
+             * EAGAIN would make callers read this as "no data yet". */
+            ESP_LOGW(TAG, "coord_recv: connection closed by peer (recvd %d/%d)",
+                     (int)recvd, (int)len);
+            errno = ECONNRESET;
             return -1;
         }
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                if (recvd == 0) {
+                if (recvd == 0 && !must_complete) {
                     /* No data consumed yet — timeout is fine, caller can retry */
                     return -1;
                 }
-                /* Partial data consumed — we MUST finish this read or the
-                 * Noise frame stream will be misaligned. Retry briefly; then
-                 * give up with an errno the callers treat as a transport
-                 * error. EAGAIN here used to read as "no data yet", and the
-                 * long poll kept polling a stream it could no longer parse. */
-                int64_t now_us = esp_timer_get_time();
-                if (partial_since_us == 0) partial_since_us = now_us;
-                if (now_us - partial_since_us >= (int64_t)ML_COORD_PARTIAL_READ_MS * 1000) {
-                    ESP_LOGE(TAG, "coord_recv partial timeout: %d/%d bytes after %d ms",
-                             (int)recvd, (int)len, (int)((now_us - partial_since_us) / 1000));
+                uint64_t now = ml_get_time_ms();
+                if (ml_shutdown_requested(ml)) {
+                    ESP_LOGW(TAG, "coord_recv: shutdown at %d/%d bytes",
+                             (int)recvd, (int)len);
+                    errno = ECANCELED;
+                    return -1;
+                }
+                if (now - progress_ms > COORD_RECV_STALL_MS ||
+                    now - start_ms > COORD_RECV_TOTAL_MS) {
+                    ESP_LOGE(TAG, "coord_recv partial timeout: %d/%d bytes after %lu ms",
+                             (int)recvd, (int)len, (unsigned long)(now - start_ms));
                     errno = ETIMEDOUT;
                     return -1;
                 }
                 vTaskDelay(pdMS_TO_TICKS(10));
                 continue;
             }
-            ESP_LOGE(TAG, "coord_recv failed: %d (errno %d, recvd %d/%d)",
-                     n, errno, (int)recvd, (int)len);
+            int err = errno;  /* logging may clobber it; callers test it */
+            if (err == ECANCELED) {
+                ESP_LOGI(TAG, "coord_recv: stopping (shutdown requested)");
+            } else {
+                ESP_LOGE(TAG, "coord_recv failed: %d (errno %d, recvd %d/%d)",
+                         n, err, (int)recvd, (int)len);
+            }
+            errno = err;
             return -1;
         }
+        uint64_t now = ml_get_time_ms();
+        if (recvd == 0 && !must_complete) {
+            start_ms = now;  /* the clock starts with the first byte */
+        }
         recvd += n;
-        partial_since_us = 0;  /* progress: the stall clock restarts */
+        progress_ms = now;
     }
     return 0;
+}
+
+static int coord_recv(microlink_t *ml, uint8_t *buf, size_t len) {
+    return coord_recv_ex(ml, buf, len, false);
 }
 
 /* ============================================================================
@@ -777,80 +348,57 @@ static int noise_send(microlink_t *ml, ml_noise_state_t *noise,
     return ret;
 }
 
-/* Receive one Noise transport frame and decrypt it to (*buf + used).
- * Returns the plaintext length, <= 0 on error / nothing.
- *
- *   max_total  hard cap on used + plaintext (the protocol/buffer limit)
- *   *cap       current size of *buf
- *   grow       true: *buf is heap-owned and is (re)allocated to fit this
- *              frame (small-RAM mode, #48); false: *buf is fixed and already
- *              at least max_total bytes.
- *
- * Returns ML_NOISE_RECV_DESYNC when the frame header was read but the frame
- * could not be taken: the caller must drop the connection.
- *
- * On error *buf stays valid and still owned by the caller. */
-static int noise_recv_into(microlink_t *ml, ml_noise_state_t *noise,
-                           uint8_t **buf, size_t used, size_t *cap,
-                           size_t max_total, bool grow) {
-    /* Read 3-byte frame header */
+/* Read and check a Noise transport frame header: [0x04][len_hi][len_lo].
+ * Returns the ciphertext length (>= 16) that noise_recv_payload() must read
+ * next, or -1. On -1, errno is EAGAIN only when nothing was consumed (no
+ * data yet); every protocol error sets a different errno, since the stream
+ * is unusable then. */
+#define NOISE_MAX_CT_LEN  (16384 + 16)
+
+static int noise_recv_header(microlink_t *ml) {
     uint8_t hdr[3];
     if (coord_recv(ml, hdr, 3) < 0) return -1;
 
     if (hdr[0] != 0x04) {
         ESP_LOGE(TAG, "Unexpected Noise frame type: 0x%02x", hdr[0]);
+        errno = EBADMSG;
         return -1;
     }
 
     uint16_t ct_len = (hdr[1] << 8) | hdr[2];
-    if (ct_len < 16) return -1;
+    if (ct_len < 16) {
+        ESP_LOGE(TAG, "Noise frame shorter than its MAC: %d", ct_len);
+        errno = EBADMSG;
+        return -1;
+    }
+    /* The header is not authenticated, and its length decides how much we
+     * allocate before the MAC check. Go's controlbase never writes a frame
+     * over 4 KB, so anything past 16 KB is a broken or hostile stream. */
+    if (ct_len > NOISE_MAX_CT_LEN) {
+        ESP_LOGE(TAG, "Noise frame length %d over the %d limit", ct_len, NOISE_MAX_CT_LEN);
+        errno = EMSGSIZE;
+        return -1;
+    }
+    return ct_len;
+}
+
+/* Read the ct_len-byte payload of the frame whose header noise_recv_header()
+ * just consumed and decrypt it into plaintext (room for ct_len - 16 bytes).
+ * Returns the plaintext length, or -1: always a hard error (errno != EAGAIN). */
+static int noise_recv_payload(microlink_t *ml, ml_noise_state_t *noise,
+                               uint16_t ct_len, uint8_t *plaintext) {
     size_t pt_len = ct_len - 16;
-    if (used > max_total || pt_len > max_total - used) {
-        ESP_LOGE(TAG, "Noise frame too large: %d bytes with %d of %d already used "
-                      "(netmap larger than the receive buffer - raise netmap_buffer_kb)",
-                 (int)pt_len, (int)used, (int)max_total);
-        return ML_NOISE_RECV_DESYNC;
-    }
-
-    /* Make room before the ciphertext is allocated, so the two do not have to
-     * coexist with a realloc that may briefly hold old + new. +1 keeps a byte
-     * for the NUL the JSON parser wants after the last message. */
-    if (used + pt_len + 1 > *cap) {
-        if (!grow) {
-            ESP_LOGE(TAG, "Noise frame does not fit a fixed %d-byte buffer", (int)*cap);
-            return ML_NOISE_RECV_DESYNC;
-        }
-        size_t want = used + pt_len + 1;
-        uint8_t *next = ml_realloc_prefer_psram(*buf, want);
-        if (!next) {
-            log_alloc_failure("control-plane receive buffer", want);
-            return ML_NOISE_RECV_DESYNC;
-        }
-        *buf = next;
-        *cap = want;
-    }
-
     uint8_t *ciphertext = ml_psram_malloc(ct_len);
     if (!ciphertext) {
-        log_alloc_failure("Noise ciphertext buffer", ct_len);
-        return ML_NOISE_RECV_DESYNC;
+        ml->ctrl_alloc_failed = true;   /* esphome-tailcat: see ctrl_nomem_streak */
+        errno = ENOMEM;
+        return -1;
     }
 
-    /* Header already consumed — payload read MUST complete or stream
-     * alignment is permanently lost. coord_recv returns -1 with EAGAIN only
-     * when it consumed nothing (the socket timeout passed before the first
-     * payload byte); a stall after a partial read comes back as ETIMEDOUT.
-     * Both are bounded by the clock: the same 5 s as inside coord_recv, so a
-     * server that dies between header and payload costs seconds, not the
-     * hours the old 300-retry counter spent on a 60 s socket timeout. */
-    int64_t payload_since_us = esp_timer_get_time();
-    while (coord_recv(ml, ciphertext, ct_len) < 0) {
-        if ((errno == EAGAIN || errno == EWOULDBLOCK) &&
-            esp_timer_get_time() - payload_since_us < (int64_t)ML_COORD_PARTIAL_READ_MS * 1000) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) errno = ETIMEDOUT;   /* a header with no payload is not "no data yet" */
+    /* Header already consumed — the payload read must complete, in one
+     * bounded read. Restarting it from byte 0 after a partial read would
+     * lose stream alignment, so any failure here is a hard error. */
+    if (coord_recv_ex(ml, ciphertext, ct_len, true) < 0) {
         ESP_LOGE(TAG, "noise_recv payload failed: ct_len=%d errno=%d", ct_len, errno);
         free(ciphertext);
         return -1;
@@ -859,9 +407,10 @@ static int noise_recv_into(microlink_t *ml, ml_noise_state_t *noise,
     if (ml_noise_decrypt(noise->rx_key, noise->rx_nonce,
                           NULL, 0,
                           ciphertext, ct_len,
-                          *buf + used) != ESP_OK) {
-        ESP_LOGE(TAG, "Noise decrypt failed (nonce=%llu)", (unsigned long long)noise->rx_nonce);
+                          plaintext) != ESP_OK) {
+        ESP_LOGE(TAG, "Noise decrypt failed (nonce=%lu)", (unsigned long)noise->rx_nonce);
         free(ciphertext);
+        errno = EBADMSG;
         return -1;
     }
     noise->rx_nonce++;
@@ -870,11 +419,18 @@ static int noise_recv_into(microlink_t *ml, ml_noise_state_t *noise,
     return (int)pt_len;
 }
 
-/* Fixed-buffer form: decrypt one frame into a caller-owned buffer of max_len bytes. */
+/* Receive and decrypt a Noise transport frame, returns plaintext length.
+ * On -1, errno is EAGAIN only when nothing was consumed (no data yet). */
 static int noise_recv(microlink_t *ml, ml_noise_state_t *noise,
                         uint8_t *plaintext, size_t max_len) {
-    size_t cap = max_len + 1;   /* nothing is written past pt_len <= max_len */
-    return noise_recv_into(ml, noise, &plaintext, 0, &cap, max_len, false);
+    int ct_len = noise_recv_header(ml);
+    if (ct_len < 0) return -1;
+    if ((size_t)ct_len - 16 > max_len) {
+        ESP_LOGE(TAG, "Noise frame too large: %d > %d", ct_len - 16, (int)max_len);
+        errno = EMSGSIZE;
+        return -1;
+    }
+    return noise_recv_payload(ml, noise, (uint16_t)ct_len, plaintext);
 }
 
 /* ============================================================================
@@ -884,88 +440,39 @@ static int noise_recv(microlink_t *ml, ml_noise_state_t *noise,
 static int do_tcp_connect(microlink_t *ml) {
     int64_t t_start = esp_timer_get_time();
 
-    /* Parse host+port out of ctrl_host once per attempt.  Accepts "host",
-     * "host:port", "http://host[:port]" and "https://host[:port]" — users
-     * paste their Headscale login_server URL verbatim.  When ctrl_host is
-     * empty we are talking to Tailscale SaaS on port 80, so fill the parsed
-     * fields with ML_CTRL_HOST and "80". */
-    if (ml->ctrl_host[0]) {
-        if (parse_host_port(ml->ctrl_host,
-                            ml->ctrl_host_parsed, sizeof(ml->ctrl_host_parsed),
-                            ml->ctrl_port_str, sizeof(ml->ctrl_port_str),
-                            &ml->use_tls) != 0) {
-            ESP_LOGE(TAG, "Invalid login_server '%s'", ml->ctrl_host);
-            return -1;
-        }
-    } else {
-        strncpy(ml->ctrl_host_parsed, ML_CTRL_HOST, sizeof(ml->ctrl_host_parsed) - 1);
-        ml->ctrl_host_parsed[sizeof(ml->ctrl_host_parsed) - 1] = '\0';
-        strncpy(ml->ctrl_port_str, "80", sizeof(ml->ctrl_port_str) - 1);
-        ml->ctrl_port_str[sizeof(ml->ctrl_port_str) - 1] = '\0';
-        ml->use_tls = false;
-    }
-
-    /* Build "Host:" / HTTP/2 :authority value.  Standard HTTP practice:
-     * omit the port suffix when it is the scheme default (80 plain / 443
-     * TLS), include it otherwise. */
-    if (strcmp(ml->ctrl_port_str, ml->use_tls ? "443" : "80") == 0) {
-        snprintf(ml->ctrl_host_hdr, sizeof(ml->ctrl_host_hdr), "%s", ml->ctrl_host_parsed);
-    } else {
-        snprintf(ml->ctrl_host_hdr, sizeof(ml->ctrl_host_hdr), "%s:%s",
-                 ml->ctrl_host_parsed, ml->ctrl_port_str);
-    }
-
-    /* ====== TLS branch ====================================================
-     * When the login server URL used https://, skip raw TCP and do a full
-     * TLS handshake using the ESP-IDF bundled CA roots (public CAs only —
-     * a self-signed Headscale cert will fail here).  On success the handle
-     * lives in ml->coord_tls and ml->coord_sock stays -1, so all subsequent
-     * I/O and teardown dispatches through the ml_conn_* helpers.
-     * Note: esp_tls owns socket creation, so the exit-node upstream pin
-     * (ml_bind_sock_to_upstream) is not applied on this path.
-     * =================================================================== */
-    if (ml->use_tls) {
-        const esp_tls_cfg_t cfg = {
-            .crt_bundle_attach = esp_crt_bundle_attach,
-            .timeout_ms        = 10000,
-            .non_block         = false,
-        };
-        esp_tls_t *tls = esp_tls_init();
-        if (tls == NULL) {
-            ESP_LOGE(TAG, "do_tcp_connect: esp_tls_init failed");
-            return -1;
-        }
-        int port_i = atoi(ml->ctrl_port_str);
-        int rc = esp_tls_conn_new_sync(ml->ctrl_host_parsed,
-                                       (int)strlen(ml->ctrl_host_parsed),
-                                       port_i, &cfg, tls);
-        if (rc != 1) {
-            ESP_LOGE(TAG, "do_tcp_connect: TLS handshake to %s:%d failed (rc=%d)",
-                     ml->ctrl_host_parsed, port_i, rc);
-            esp_tls_conn_destroy(tls);
-            return -1;
-        }
-        ml->coord_tls  = tls;
-        ml->coord_sock = -1;
-        int64_t t_tls = esp_timer_get_time();
-        ESP_LOGI(TAG, "TLS connected to %s:%d ([TIMING] %lld ms)",
-                 ml->ctrl_host_parsed, port_i, (t_tls - t_start) / 1000);
-        return 0;
-    }
-    /* else: plain-TCP path below — unchanged apart from the parsed host/port */
-
-    ESP_LOGI(TAG, "Resolving %s (port %s)...", ml->ctrl_host_parsed, ml->ctrl_port_str);
+    ESP_LOGI(TAG, "Resolving %s...", CTRL_HOST(ml));
 
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
     struct addrinfo *res = NULL;
 
-    if (ml_getaddrinfo(ml->ctrl_host_parsed, ml->ctrl_port_str, &hints, &res) != 0 || !res) {
-        ESP_LOGE(TAG, "DNS resolve failed for %s", ml->ctrl_host_parsed);
+#ifdef CONFIG_ML_CTRL_TLS
+    const char *ctrl_port = "443";
+#else
+    const char *ctrl_port = "80";
+#endif
+    char ctrl_port_buf[6];   /* esphome-tailcat: config.ctrl_port */
+    if (ml->config.ctrl_port) {
+        snprintf(ctrl_port_buf, sizeof(ctrl_port_buf), "%u", (unsigned)ml->config.ctrl_port);
+        ctrl_port = ctrl_port_buf;
+    }
+#ifdef CONFIG_ML_CTRL_TLS
+    const unsigned ctrl_default_port = 443;
+#else
+    const unsigned ctrl_default_port = 80;
+#endif
+    ml->ctrl_authority[0] = '\0';
+    if (ml->config.ctrl_port && ml->config.ctrl_port != ctrl_default_port) {
+        snprintf(ml->ctrl_authority, sizeof(ml->ctrl_authority), "%s:%u", CTRL_HOST(ml),
+                 (unsigned)ml->config.ctrl_port);
+    }
+
+    if (ml_getaddrinfo(CTRL_HOST(ml), ctrl_port, &hints, &res) != 0 || !res) {
+        ESP_LOGE(TAG, "DNS resolve failed for %s", CTRL_HOST(ml));
         return -1;
     }
 
     int64_t t_dns = esp_timer_get_time();
-    ESP_LOGI(TAG, "[TIMING] DNS resolve: %lld ms", (t_dns - t_start) / 1000);
+    ESP_LOGI(TAG, "[TIMING] DNS resolve: %ld ms", (long)((t_dns - t_start) / 1000));
 
     int sock = ml_socket(res->ai_family, SOCK_STREAM, IPPROTO_TCP);
     if (sock < 0) {
@@ -989,10 +496,7 @@ static int do_tcp_connect(microlink_t *ml) {
     ml_setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
     ml_setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
 
-    /* Keep the control-plane socket off the exit-node tunnel (see helper). */
-    ml_bind_sock_to_upstream(ml, sock);
-
-    ESP_LOGI(TAG, "Connecting to %s:%s...", ml->ctrl_host_parsed, ml->ctrl_port_str);
+    ESP_LOGI(TAG, "Connecting to %s:%s...", CTRL_HOST(ml), ctrl_port);
 
     if (ml_connect(sock, res->ai_addr, res->ai_addrlen) < 0) {
         ESP_LOGE(TAG, "TCP connect failed: %d", errno);
@@ -1003,10 +507,22 @@ static int do_tcp_connect(microlink_t *ml) {
     ml_freeaddrinfo(res);
 
     int64_t t_tcp = esp_timer_get_time();
-    ESP_LOGI(TAG, "[TIMING] TCP connect: %lld ms (total: %lld ms)",
-             (t_tcp - t_dns) / 1000, (t_tcp - t_start) / 1000);
+    ESP_LOGI(TAG, "[TIMING] TCP connect: %ld ms (total: %ld ms)",
+             (long)((t_tcp - t_dns) / 1000), (long)((t_tcp - t_start) / 1000));
 
     ml->coord_sock = sock;
+    coord_set_rcv_timeout(ml, 10000);  /* same 10 s, now in slices */
+
+#ifdef CONFIG_ML_CTRL_TLS
+    if (ml_coord_tls_handshake(ml, CTRL_HOST(ml)) < 0) {
+        ml_close_sock(ml->coord_sock);
+        ml->coord_sock = -1;
+        return -1;
+    }
+    int64_t t_tls = esp_timer_get_time();
+    ESP_LOGI(TAG, "[TIMING] Control TLS handshake: %ld ms", (long)((t_tls - t_tcp) / 1000));
+#endif
+
     return 0;
 }
 
@@ -1014,36 +530,154 @@ static int do_tcp_connect(microlink_t *ml) {
  * State: NOISE_HANDSHAKE (HTTP/1.1 Upgrade with Noise msg1)
  * ========================================================================== */
 
-/* Server proactive data (stored between handshake and H2 preface) */
-static uint8_t *s_server_extra_data = NULL;
-static int s_server_extra_data_len = 0;
+/* Server proactive data is kept in ml->coord_st.extra_data between the
+ * handshake and the H2 preface. */
+
+/* Upper bound for the proactive frames kept from the handshake. EarlyNoise
+ * is a few small frames; Go servers never write a frame over 4 KB. */
+#define PROACTIVE_MAX_BYTES  16384
+
+/* The read that picked up the proactive frames can end in the middle of
+ * one (on slow links HTTP 101, msg2 and part of an EarlyNoise frame arrive
+ * in one segment). Read the missing bytes so the buffer ends on a frame
+ * boundary: process_proactive_frames() only sees this buffer, and a tail
+ * left on the socket would be taken for the next frame header.
+ * *buf is replaced when it grows. Returns 0, or -1 if the rest never came. */
+static int complete_proactive_frames(microlink_t *ml, uint8_t **buf, int *len) {
+    int off = 0;
+    for (;;) {
+        int need = 0;
+        while (off < *len) {
+            if (off + 3 > *len) {
+                need = off + 3 - *len;          /* frame header cut off */
+                break;
+            }
+            int fl = ((*buf)[off + 1] << 8) | (*buf)[off + 2];
+            if (off + 3 + fl > *len) {
+                need = off + 3 + fl - *len;     /* frame payload cut off */
+                break;
+            }
+            off += 3 + fl;
+        }
+        if (need == 0) return 0;
+
+        if (need <= 0 || *len < 0 || *len > PROACTIVE_MAX_BYTES ||
+            need > PROACTIVE_MAX_BYTES - *len) {
+            ESP_LOGE(TAG, "Proactive frame at offset %d too large (%d bytes missing)", off, need);
+            return -1;
+        }
+        const size_t alloc_len = (size_t)*len + (size_t)need;   /* <= PROACTIVE_MAX_BYTES */
+        ESP_LOGI(TAG, "Incomplete proactive frame at offset %d, reading %d more bytes", off, need);
+        uint8_t *nb = ml_psram_malloc(alloc_len);
+        if (!nb) return -1;
+        memcpy(nb, *buf, *len);
+        free(*buf);
+        *buf = nb;
+        if (coord_recv_ex(ml, nb + *len, need, true) < 0) {
+            ESP_LOGE(TAG, "Rest of proactive frame did not arrive");
+            return -1;
+        }
+        *len += need;
+    }
+}
+
+/* esphome-tailcat: fetch a custom control plane's Noise key from /key (config
+ * ctrl_fetch_noise_key). The key authenticates every later exchange, so it is only taken
+ * over https with the certificate checked, unless ctrl_key_http says otherwise. */
+#define CTRL_KEY_BODY_MAX 512
+static bool fetch_ctrl_noise_key(microlink_t *ml, uint8_t key_out[32]) {
+    char url[160];
+    const bool https = !ml->config.ctrl_key_http;
+    if (ml->config.ctrl_port) {
+        snprintf(url, sizeof(url), "%s://%s:%u/key?v=%d", https ? "https" : "http",
+                 CTRL_HOST(ml), (unsigned)ml->config.ctrl_port, ML_CTRL_PROTOCOL_VER);
+    } else {
+        snprintf(url, sizeof(url), "%s://%s/key?v=%d", https ? "https" : "http",
+                 CTRL_HOST(ml), ML_CTRL_PROTOCOL_VER);
+    }
+    if (!https) {
+        ESP_LOGW(TAG, "Control plane key over plain http (%s): anyone on the path can pose as "
+                      "the server", url);
+    }
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .crt_bundle_attach = https ? esp_crt_bundle_attach : NULL,
+        .timeout_ms = 10000,
+        .keep_alive_enable = false,
+        .disable_auto_redirect = true,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) return false;
+    bool ok = false;
+    char body[CTRL_KEY_BODY_MAX + 1];
+    int len = 0;
+    if (esp_http_client_open(client, 0) != ESP_OK) goto out;
+    if (esp_http_client_fetch_headers(client) < 0) goto out;
+    if (esp_http_client_get_status_code(client) != 200) {
+        ESP_LOGE(TAG, "Control plane key: HTTP %d from %s", esp_http_client_get_status_code(client), url);
+        goto out;
+    }
+    while (len < CTRL_KEY_BODY_MAX) {
+        int n = esp_http_client_read(client, body + len, CTRL_KEY_BODY_MAX - len);
+        if (n < 0) goto out;
+        if (n == 0) break;
+        len += n;
+    }
+    body[len] = '\0';
+    cJSON *j = json_parse_bounded_len(body, (size_t)len);
+    if (j) {
+        const cJSON *pk = cJSON_GetObjectItemCaseSensitive(j, "publicKey");
+        if (cJSON_IsString(pk) && strncmp(pk->valuestring, "mkey:", 5) == 0 &&
+            parse_key32(pk->valuestring + 5, key_out)) {
+            ok = true;
+        }
+        cJSON_Delete(j);
+    }
+    if (!ok) ESP_LOGE(TAG, "Control plane key: no valid publicKey in the reply from %s", url);
+out:
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    if (!ok && len == 0) ESP_LOGE(TAG, "Control plane key: fetch from %s failed", url);
+    return ok;
+}
 
 static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
     int64_t t_noise_start = esp_timer_get_time();
+    /* A challenge belongs to one connection: never answer a previous one. */
+    ml->coord_st.has_node_key_challenge = false;
 
-    /* For custom control planes (Headscale / Ionscale / dev coordinators),
-     * each instance generates its own Noise keypair, so the hardcoded
-     * Tailscale SaaS server pubkey in ml_noise_init would always fail the
-     * ChaCha20-Poly1305 machine-key decrypt.  Fetch the real server pubkey
-     * from /key?v=<ML_CTRL_PROTOCOL_VER> here, once, and cache it on ml.  (ctrl_host_parsed /
-     * ctrl_port_str were filled by do_tcp_connect just before this state.) */
-    const uint8_t *server_pubkey = NULL;
-    if (ml->ctrl_host[0]) {
-        if (!ml->ctrl_noise_pubkey_valid) {
-            if (fetch_server_pubkey(ml, ml->ctrl_host_parsed, ml->ctrl_port_str) != 0) {
-                ESP_LOGE(TAG, "Failed to fetch server Noise pubkey from %s",
-                         ml->ctrl_host_parsed);
-                return -1;
-            }
-        }
-        server_pubkey = ml->ctrl_noise_pubkey;
+    /* Initialize Noise state with our machine key and the control plane's
+     * server key. Priority: config-struct key (runtime, e.g. fetched from
+     * https://<control-host>/key?v=131 at provisioning time) >
+     * CONFIG_ML_CTRL_NOISE_PUBKEY_HEX (build-time) > built-in Tailscale key. */
+    const uint8_t *server_key = NULL;
+    if (ml->ctrl_noise_pubkey_set) {
+        server_key = ml->ctrl_noise_pubkey;
     }
-
-    /* Initialize Noise state with our machine key and the server's Noise
-     * static public key (NULL = hardcoded Tailscale SaaS server key). */
+    /* esphome-tailcat: a custom control plane's key, fetched before every handshake (a
+     * server can rotate it; a failed fetch fails the handshake, never falls back). */
+    static uint8_t fetched_server_key[32];
+    if (!server_key && ml->config.ctrl_fetch_noise_key && ml->ctrl_host[0]
+#ifdef CONFIG_ML_CTRL_NOISE_PUBKEY_HEX
+        && CONFIG_ML_CTRL_NOISE_PUBKEY_HEX[0] == '\0'
+#endif
+        ) {
+        if (!fetch_ctrl_noise_key(ml, fetched_server_key)) return -1;
+        server_key = fetched_server_key;
+    }
+#ifdef CONFIG_ML_CTRL_NOISE_PUBKEY_HEX
+    static uint8_t custom_server_key[32];
+    if (!server_key && CONFIG_ML_CTRL_NOISE_PUBKEY_HEX[0] != '\0') {
+        if (hex_to_bytes(CONFIG_ML_CTRL_NOISE_PUBKEY_HEX, custom_server_key, 32) == 32) {
+            server_key = custom_server_key;
+        } else {
+            ESP_LOGE(TAG, "Invalid ML_CTRL_NOISE_PUBKEY_HEX (need 64 hex chars) — using built-in key");
+        }
+    }
+#endif
     ml_noise_init(noise,
                    ml->machine_private_key, ml->machine_public_key,
-                   server_pubkey);
+                   server_key);
 
     /* Build Noise message 1 (101 bytes) */
     uint8_t msg1[128];
@@ -1062,7 +696,10 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
 
     /* Send HTTP/1.1 Upgrade request with Noise msg1 in header */
     char *http_req = ml_psram_malloc(512 + b64_len);
-    if (!http_req) return -1;
+    if (!http_req) {
+        ml->ctrl_alloc_failed = true;   /* esphome-tailcat: see ctrl_nomem_streak */
+        return -1;
+    }
 
     int req_len = snprintf(http_req, 512 + b64_len,
         "POST /ts2021 HTTP/1.1\r\n"
@@ -1073,7 +710,7 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
         "X-Tailscale-Handshake: %s\r\n"
         "Content-Length: 0\r\n"
         "\r\n",
-        CTRL_HOST_HDR(ml), msg1_b64);
+        CTRL_AUTHORITY(ml), msg1_b64);
 
     ESP_LOGI(TAG, "Sending Noise handshake (msg1=%d bytes, b64=%d chars)", (int)msg1_len, (int)b64_len);
 
@@ -1086,9 +723,12 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
     /* Read HTTP response - use large recv() because server often sends
      * HTTP 101 headers + Noise msg2 + proactive frames in the same TCP segment */
     uint8_t *resp = ml_psram_malloc(2048);
-    if (!resp) return -1;
+    if (!resp) {
+        ml->ctrl_alloc_failed = true;   /* esphome-tailcat */
+        return -1;
+    }
 
-    int total = ml_conn_read(ml, resp, 2047);
+    int total = coord_raw_recv(ml, resp, 2047);
     if (total <= 0) {
         ESP_LOGE(TAG, "Handshake recv failed: %d (errno=%d)", total, errno);
         free(resp);
@@ -1098,8 +738,8 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
 
     ESP_LOGI(TAG, "HTTP response received: %d bytes", total);
 
-    /* Verify 101 Switching Protocols */
-    if (strstr((char *)resp, "101") == NULL) {
+    /* Verify 101 Switching Protocols (status line only, not anywhere in the body) */
+    if (strncmp((char *)resp, "HTTP/1.1 101", 12) != 0) {
         ESP_LOGE(TAG, "Noise upgrade rejected: %.200s", resp);
         free(resp);
         return -1;
@@ -1123,8 +763,9 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
     int body_buf_len = 0;
 
     if (body_len > 0) {
-        /* esphome-tailcat fix: at least 3 bytes, the frame header read below fills it to 3. */
-        body_buf = ml_psram_malloc(body_len < 3 ? 3 : body_len);
+        /* The 3-byte header read below may write into this buffer even when
+         * body_len is 1-2 bytes; never allocate less than it may receive. */
+        body_buf = ml_psram_malloc(body_len < 512 ? 512 : body_len);
         if (body_buf) {
             memcpy(body_buf, body_start, body_len);
             body_buf_len = body_len;
@@ -1138,7 +779,10 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
         /* Need to read from socket - allocate buffer if not yet */
         if (!body_buf) {
             body_buf = ml_psram_malloc(512);
-            if (!body_buf) return -1;
+            if (!body_buf) {
+                ml->ctrl_alloc_failed = true;   /* esphome-tailcat */
+                return -1;
+            }
         }
         if (coord_recv(ml, body_buf + body_buf_len, 3 - body_buf_len) < 0) {
             ESP_LOGE(TAG, "Failed to read Noise msg2 header");
@@ -1160,9 +804,9 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
         return -1;
     }
 
-    /* Noise IK msg2 is always a 32-byte ephemeral key + 16-byte tag. Any
-     * other length is not ours to decrypt: a longer one made
-     * ml_noise_read_msg2 decrypt into a NULL buffer (TimelyToga/microlink fork). */
+    /* Noise IK msg2 is exactly the 32-byte ephemeral key + 16-byte tag.
+     * Anything else is not a coordinator we understand - refuse it rather
+     * than decrypting an attacker-chosen length. */
     if (payload_len != 48) {
         ESP_LOGE(TAG, "Unexpected Noise msg2 length: %d (expected 48)", payload_len);
         free(body_buf);
@@ -1199,7 +843,7 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
     }
 
     int64_t t_noise_done = esp_timer_get_time();
-    ESP_LOGI(TAG, "[TIMING] Noise handshake: %lld ms", (t_noise_done - t_noise_start) / 1000);
+    ESP_LOGI(TAG, "[TIMING] Noise handshake: %ld ms", (long)((t_noise_done - t_noise_start) / 1000));
     ESP_LOGI(TAG, "Noise handshake complete, transport keys derived");
 
     /* Save extra data after msg2 (proactive server transport frames)
@@ -1227,12 +871,11 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
          * Server sends EarlyNoise immediately after msg2, so they should
          * arrive within a few hundred ms even on slow cellular links. */
         ESP_LOGI(TAG, "No extra data in initial buffer, reading proactive frames from socket...");
-        struct timeval short_tv = { .tv_sec = 2, .tv_usec = 0 };
-        ml_setsockopt(ml_conn_sockfd(ml), SOL_SOCKET, SO_RCVTIMEO, &short_tv, sizeof(short_tv));
+        coord_set_rcv_timeout(ml, 2000);
 
         extra_data = ml_psram_malloc(1024);
         if (extra_data) {
-            int n = ml_conn_read(ml, extra_data, 1024);
+            int n = coord_raw_recv(ml, extra_data, 1024);
             if (n > 0) {
                 extra_len = n;
                 ESP_LOGI(TAG, "Read %d bytes of proactive frames from socket", extra_len);
@@ -1245,8 +888,14 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
         }
 
         /* Restore normal recv timeout */
-        struct timeval normal_tv = { .tv_sec = 60, .tv_usec = 0 };
-        ml_setsockopt(ml_conn_sockfd(ml), SOL_SOCKET, SO_RCVTIMEO, &normal_tv, sizeof(normal_tv));
+        coord_set_rcv_timeout(ml, 60000);
+    }
+
+    if (extra_data && extra_len > 0 &&
+        complete_proactive_frames(ml, &extra_data, &extra_len) < 0) {
+        free(extra_data);
+        free(body_buf);
+        return -1;
     }
 
     if (extra_data && extra_len > 0) {
@@ -1267,9 +916,9 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
         ESP_LOGI(TAG, "Server sent %d proactive transport frames", frame_count);
 
         /* Store for processing after handshake */
-        if (s_server_extra_data) free(s_server_extra_data);
-        s_server_extra_data = extra_data;
-        s_server_extra_data_len = extra_len;
+        if (ml->coord_st.extra_data) free(ml->coord_st.extra_data);
+        ml->coord_st.extra_data = extra_data;
+        ml->coord_st.extra_data_len = extra_len;
     } else {
         if (extra_data) free(extra_data);
     }
@@ -1286,12 +935,12 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
  * ========================================================================== */
 
 static void process_proactive_frames(microlink_t *ml, ml_noise_state_t *noise) {
-    if (!s_server_extra_data || s_server_extra_data_len <= 0) {
+    if (!ml->coord_st.extra_data || ml->coord_st.extra_data_len <= 0) {
         return;
     }
 
-    ESP_LOGI(TAG, "Processing %d bytes of server proactive data", s_server_extra_data_len);
-    s_has_node_key_challenge = false;
+    ESP_LOGI(TAG, "Processing %d bytes of server proactive data", ml->coord_st.extra_data_len);
+    ml->coord_st.has_node_key_challenge = false;
 
     /* Decrypt ALL proactive frames and accumulate plaintext.
      * EarlyNoise content (magic + length + JSON) is split across
@@ -1306,11 +955,11 @@ static void process_proactive_frames(microlink_t *ml, ml_noise_state_t *noise) {
     int frame_count = 0;
     uint64_t nonce = 0;
 
-    while (offset + 3 <= s_server_extra_data_len) {
-        uint8_t ft = s_server_extra_data[offset];
-        uint16_t fl = (s_server_extra_data[offset + 1] << 8) | s_server_extra_data[offset + 2];
+    while (offset + 3 <= ml->coord_st.extra_data_len) {
+        uint8_t ft = ml->coord_st.extra_data[offset];
+        uint16_t fl = (ml->coord_st.extra_data[offset + 1] << 8) | ml->coord_st.extra_data[offset + 2];
 
-        if (offset + 3 + fl > s_server_extra_data_len) break;
+        if (offset + 3 + fl > ml->coord_st.extra_data_len) break;
 
         ESP_LOGI(TAG, "Proactive frame %d: type=0x%02x, len=%u", frame_count, ft, fl);
 
@@ -1321,7 +970,7 @@ static void process_proactive_frames(microlink_t *ml, ml_noise_state_t *noise) {
             if (plaintext) {
                 esp_err_t ret = ml_noise_decrypt(noise->rx_key, nonce,
                                                   NULL, 0,
-                                                  s_server_extra_data + offset + 3, fl,
+                                                  ml->coord_st.extra_data + offset + 3, fl,
                                                   plaintext);
                 if (ret == ESP_OK) {
                     ESP_LOGI(TAG, "  Decrypted frame %d: %d bytes (nonce=%d)",
@@ -1369,9 +1018,11 @@ static void process_proactive_frames(microlink_t *ml, ml_noise_state_t *noise) {
                     /* Parse "chalpub:hex..." format (v1 lines 1402-1424) */
                     if (strncmp(chal_str, "chalpub:", 8) == 0) {
                         const char *hex = chal_str + 8;
-                        if (hex_to_bytes(hex, s_node_key_challenge, 32) == 32) {
-                            s_has_node_key_challenge = true;
+                        if (parse_key32(hex, ml->coord_st.node_key_challenge)) {
+                            ml->coord_st.has_node_key_challenge = true;
                             ESP_LOGI(TAG, "NodeKeyChallenge decoded (32 bytes)");
+                        } else {
+                            ESP_LOGW(TAG, "NodeKeyChallenge malformed, ignored");
                         }
                     }
                 }
@@ -1385,9 +1036,9 @@ static void process_proactive_frames(microlink_t *ml, ml_noise_state_t *noise) {
     ESP_LOGI(TAG, "Setting rx_nonce=%d (skipping %d proactive frames)", frame_count, frame_count);
     noise->rx_nonce = frame_count;
 
-    free(s_server_extra_data);
-    s_server_extra_data = NULL;
-    s_server_extra_data_len = 0;
+    free(ml->coord_st.extra_data);
+    ml->coord_st.extra_data = NULL;
+    ml->coord_st.extra_data_len = 0;
 }
 
 /* ============================================================================
@@ -1414,10 +1065,6 @@ static int do_h2_preface(microlink_t *ml, ml_noise_state_t *noise) {
      * beyond the 65535 default. SETTINGS INITIAL_WINDOW_SIZE only sets per-stream
      * window; the connection-level window starts at 65535 and must be explicitly
      * expanded with WINDOW_UPDATE on stream 0. */
-    /* Unsigned: a buffer below 64 KB (sdkconfig_options can set one) used to
-     * underflow this to ~4 GB, which breaks the RFC 7540 window limit and
-     * the control plane answers with GOAWAY right after registration
-     * (upstream PR #35). */
     uint32_t conn_window_delta = (ML_H2_BUFFER_SIZE > 65535) ? (ML_H2_BUFFER_SIZE - 65535) : 0;
     if (conn_window_delta > 0) {
         int wu_len = ml_h2_build_window_update(h2_init + pos, sizeof(h2_init) - pos,
@@ -1445,7 +1092,7 @@ static int do_h2_preface(microlink_t *ml, ml_noise_state_t *noise) {
     }
 
     int64_t t_h2_done = esp_timer_get_time();
-    ESP_LOGI(TAG, "[TIMING] H2 preface: %lld ms", (t_h2_done - t_h2_start) / 1000);
+    ESP_LOGI(TAG, "[TIMING] H2 preface: %ld ms", (long)((t_h2_done - t_h2_start) / 1000));
 
     return 0;
 }
@@ -1454,46 +1101,129 @@ static int do_h2_preface(microlink_t *ml, ml_noise_state_t *noise) {
  * State: REGISTER - Send RegisterRequest, parse RegisterResponse
  * ========================================================================== */
 
-/* The one Hostinfo builder. The control plane keeps the LAST Hostinfo it
- * receives, so every message that carries one (RegisterRequest, the initial
- * MapRequest, the long-poll MapRequest, the endpoint update) must carry the
- * same fields -- four hand-copied blocks used to drift (IPNVersion was in two
- * of them, which wiped the client version from the admin console after every
- * reconnect). NetInfo lives INSIDE Hostinfo: the control plane reads
- * Hostinfo.NetInfo.PreferredDERP to populate Node.HomeDERP for the peers.
- * RoutableIPs are the advertised subnet routes (--advertise-routes); each
- * still needs admin approval before traffic flows. Returns NULL on OOM. */
-static cJSON *build_hostinfo(microlink_t *ml) {
-    cJSON *hostinfo = cJSON_CreateObject();
-    if (!hostinfo) return NULL;
-    const char *dev_name = (ml->config.device_name && ml->config.device_name[0]) ? ml->config.device_name : microlink_default_device_name();
-    cJSON_AddStringToObject(hostinfo, "Hostname", dev_name);
-    if (ml->config.ipn_version && ml->config.ipn_version[0]) {
-        cJSON_AddStringToObject(hostinfo, "IPNVersion", ml->config.ipn_version);
+/* do_register: the control plane rejected our auth (vs. -1 = I/O error) */
+#define ML_REG_AUTH_FAILED (-2)
+#define ML_REG_NEEDS_LOGIN (-3)   /* new AuthURL: the user has to log in */
+#define ML_REG_PENDING     (-4)   /* Followup came back before the login was done */
+
+/* How long one Followup request waits for the user to finish logging in
+ * before the connection is renewed and the Followup sent again. */
+#define ML_LOGIN_FOLLOWUP_WAIT_MS 60000
+
+/* ml->auth_url is written by the coord task and copied out by
+ * microlink_get_auth_url() from any task. */
+static portMUX_TYPE s_auth_url_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void set_auth_url(microlink_t *ml, const char *url) {
+    taskENTER_CRITICAL(&s_auth_url_lock);
+    if (url) {
+        strlcpy(ml->auth_url, url, sizeof(ml->auth_url));
+    } else {
+        ml->auth_url[0] = '\0';
     }
-    cJSON_AddStringToObject(hostinfo, "OS", "linux");
+    taskEXIT_CRITICAL(&s_auth_url_lock);
+}
+
+esp_err_t microlink_get_auth_url(microlink_t *ml, char *buf, size_t buf_len) {
+    if (!ml || !buf || buf_len == 0) return ESP_ERR_INVALID_ARG;
+    esp_err_t ret = ESP_OK;
+    taskENTER_CRITICAL(&s_auth_url_lock);
+    size_t n = strnlen(ml->auth_url, sizeof(ml->auth_url));
+    if (n == 0) {
+        ret = ESP_ERR_NOT_FOUND;
+    } else if (n >= buf_len) {
+        ret = ESP_ERR_INVALID_SIZE;
+    } else {
+        memcpy(buf, ml->auth_url, n + 1);
+    }
+    taskEXIT_CRITICAL(&s_auth_url_lock);
+    return ret;
+}
+
+/* An AuthURL is shown to the user (and as a QR code), so accept only a
+ * plain http(s) URL of printable ASCII that fits. */
+static bool auth_url_ok(const char *url) {
+    if (strncmp(url, "https://", 8) != 0 && strncmp(url, "http://", 7) != 0) return false;
+    size_t n = strnlen(url, MICROLINK_AUTH_URL_MAX);
+    if (n >= MICROLINK_AUTH_URL_MAX) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (url[i] <= 0x20 || url[i] >= 0x7F) return false;
+    }
+    return true;
+}
+
+/* The IPv6 entry of a node's Addresses ("fd7a:.../128"), if any. */
+static bool addresses_ip6(const cJSON *addresses, uint8_t out[16]) {
+    const cJSON *a;
+    cJSON_ArrayForEach(a, addresses) {
+        if (!cJSON_IsString(a) || !strchr(a->valuestring, ':')) continue;
+        char buf[48];
+        size_t n = strcspn(a->valuestring, "/");
+        if (n == 0 || n >= sizeof(buf)) continue;
+        memcpy(buf, a->valuestring, n);
+        buf[n] = '\0';
+        ip6_addr_t ip6;
+        if (!ip6addr_aton(buf, &ip6)) continue;
+        memcpy(out, ip6.addr, 16);
+        return true;
+    }
+    return false;
+}
+
+/* Hostinfo, sent in RegisterRequest and every MapRequest. The control plane
+ * reads NetInfo.PreferredDERP from inside it to set Node.HomeDERP for the
+ * other peers, and RoutableIPs for subnet routes / exit node. */
+static void add_hostinfo(microlink_t *ml, cJSON *root) {
+    cJSON *hostinfo = cJSON_CreateObject();
+    if (!hostinfo) return;
+    const char *dev_name = (ml->config.device_name && ml->config.device_name[0])
+                               ? ml->config.device_name : microlink_default_device_name();
+    cJSON_AddStringToObject(hostinfo, "Hostname", dev_name);
+    cJSON_AddStringToObject(hostinfo, "OS", ML_HOSTINFO_OS);
     cJSON_AddStringToObject(hostinfo, "OSVersion", "ESP-IDF");
     cJSON_AddStringToObject(hostinfo, "GoArch", "arm");
-    if (ml->advertise_routes[0]) {
-        cJSON_AddItemToObject(hostinfo, "RoutableIPs",
-                              build_routable_ips_array(ml->advertise_routes));
+    if (ml->config.ipn_version && ml->config.ipn_version[0]) {   /* esphome-tailcat */
+        cJSON_AddStringToObject(hostinfo, "IPNVersion", ml->config.ipn_version);
     }
+
     cJSON *netinfo = cJSON_CreateObject();
     if (netinfo) {
-        /* The region we actually sit on. Peers reach us through the region the
-         * control plane advertises for us, and that is this value echoed back
-         * as Node.HomeDERP: reporting the configured default while the relay
-         * connection followed the netcheck pick sent peers to a relay we were
-         * not connected to. Ported from the Csontikka/microlink fork (21929f5). */
-        cJSON_AddNumberToObject(netinfo, "PreferredDERP",
-                                ml->derp_home_region ? ml->derp_home_region : ml->derp_region_default);
+        cJSON_AddNumberToObject(netinfo, "PreferredDERP", ML_DERP_REGION);
         if (ml->stun_nat_checked) {
             cJSON_AddBoolToObject(netinfo, "MappingVariesByDestIP", ml->nat_mapping_varies);
         }
         cJSON_AddItemToObject(hostinfo, "NetInfo", netinfo);
     }
-    return hostinfo;
+
+    if (ml->route_count > 0 || ml->route6_count > 0) {
+        cJSON *routes = cJSON_CreateArray();
+        if (routes) {
+            for (int i = 0; i < ml->route_count; i++) {
+                char cidr[20];
+                ml_routes_format(&ml->routes[i], cidr, sizeof(cidr));
+                cJSON_AddItemToArray(routes, cJSON_CreateString(cidr));
+            }
+            for (int i = 0; i < ml->route6_count; i++) {
+                char cidr[48];
+                ml_routes6_format(&ml->routes6[i], cidr, sizeof(cidr));
+                cJSON_AddItemToArray(routes, cJSON_CreateString(cidr));
+            }
+            /* Tailscale treats a node as an exit node only when it
+             * advertises both default routes (tsaddr.ContainsExitRoutes),
+             * as `tailscale up --advertise-exit-node` does. The tunnel is
+             * IPv4-only, so IPv6 sent to it is dropped. */
+            if (ml_routes_is_exit_node(ml->routes, ml->route_count)) {
+                cJSON_AddItemToArray(routes, cJSON_CreateString("::/0"));
+            }
+            cJSON_AddItemToObject(hostinfo, "RoutableIPs", routes);
+        }
+    }
+
+    cJSON_AddItemToObject(root, "Hostinfo", hostinfo);
 }
+
+/* esphome-tailcat: the RegisterRequest carries the auth key; wipe its copies before free. */
+#define WIPE_FREE(p, n) do { mbedtls_platform_zeroize((p), (n)); free(p); } while (0)
 
 static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     int64_t t_reg_start = esp_timer_get_time();
@@ -1511,33 +1241,34 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     snprintf(key_str, sizeof(key_str), "nodekey:%s", key_hex);
     cJSON_AddStringToObject(root, "NodeKey", key_str);
 
-    /* Auth - only include if auth_key is valid (matching v1 behavior) */
-    if (ml->config.auth_key && strlen(ml->config.auth_key) > 0) {
+    /* Interactive login in progress: ask the server to answer once the
+     * user has finished (it holds the request until then). Otherwise send
+     * the auth key, if there is one; without it the server replies with an
+     * AuthURL. */
+    bool followup = ml->auth_url[0] != '\0';
+    if (followup) {
+        cJSON_AddStringToObject(root, "Followup", ml->auth_url);
+    } else if (ml->config.auth_key && strlen(ml->config.auth_key) > 0) {
         cJSON *auth = cJSON_CreateObject();
         cJSON_AddStringToObject(auth, "AuthKey", ml->config.auth_key);
         cJSON_AddItemToObject(root, "Auth", auth);
     }
 
-    /* Hostinfo */
-    {
-        cJSON *hostinfo = build_hostinfo(ml);
-        if (!hostinfo) { cJSON_Delete(root); return -1; }
-        cJSON_AddItemToObject(root, "Hostinfo", hostinfo);
-    }
+    add_hostinfo(ml, root);
 
     /* NodeKeyChallengeResponse - prove we own the WireGuard private key
      * Server sends challenge public key in EarlyNoise; we respond with
      * X25519(wg_private_key, challenge_public_key). (v1 lines 1754-1785) */
-    if (s_has_node_key_challenge) {
+    if (ml->coord_st.has_node_key_challenge) {
         ESP_LOGI(TAG, "Computing NodeKeyChallengeResponse...");
 
         /* X25519(wg_private_key, challenge_public_key) */
         uint8_t challenge_pub_copy[32];
-        memcpy(challenge_pub_copy, s_node_key_challenge, 32);
+        memcpy(challenge_pub_copy, ml->coord_st.node_key_challenge, 32);
         challenge_pub_copy[31] &= 0x7F;  /* Clear high bit per RFC 7748 */
 
         uint8_t challenge_response[32];
-        ml_x25519(challenge_response, ml->wg_private_key, challenge_pub_copy, 1);
+        x25519(challenge_response, ml->wg_private_key, challenge_pub_copy, 1);
 
         /* Encode as "chalresp:hex..." */
         char chalresp_hex[65];
@@ -1547,7 +1278,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         cJSON_AddStringToObject(root, "NodeKeyChallengeResponse", chalresp_str);
         ESP_LOGI(TAG, "Added NodeKeyChallengeResponse");
     } else {
-        ESP_LOGW(TAG, "No nodeKeyChallenge received - registration may fail!");
+        ESP_LOGI(TAG, "No nodeKeyChallenge from server (normal for Ionscale)");
     }
 
     char *json_str = cJSON_PrintUnformatted(root);
@@ -1555,43 +1286,42 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     if (!json_str) return -1;
 
     size_t json_len = strlen(json_str);
-    /* esphome-tailcat: the request text carries the auth key, so the two largest copies (this
-     * text and the H2 frame) are wiped before free. cJSON frees its own copy unwiped, and
-     * ml->config.auth_key stays in RAM: this only shortens what lingers in the heap. */
     ESP_LOGI(TAG, "RegisterRequest: %d bytes", (int)json_len);
 
     /* Build HTTP/2 HEADERS + DATA frames */
     uint8_t *h2_buf = ml_psram_malloc(json_len + 512);
-    if (!h2_buf) { mbedtls_platform_zeroize(json_str, json_len); free(json_str); return -1; }
+    if (!h2_buf) { WIPE_FREE(json_str, json_len); return -1; }
 
     int h2_pos = 0;
 
     /* HEADERS frame (POST /machine/register) */
     int hdr_len = ml_h2_build_headers_frame(h2_buf + h2_pos, json_len + 512 - h2_pos,
                                               "POST", "/machine/register",
-                                              CTRL_HOST_HDR(ml), "application/json",
+                                              CTRL_AUTHORITY(ml), "application/json",
                                               1, false);
-    if (hdr_len < 0) { mbedtls_platform_zeroize(json_str, json_len); free(json_str); mbedtls_platform_zeroize(h2_buf, json_len + 512); free(h2_buf); return -1; }
+    if (hdr_len < 0) { WIPE_FREE(json_str, json_len); WIPE_FREE(h2_buf, json_len + 512); return -1; }
     h2_pos += hdr_len;
 
     /* DATA frame (JSON body, END_STREAM) */
     int data_len = ml_h2_build_data_frame(h2_buf + h2_pos, json_len + 512 - h2_pos,
                                             (uint8_t *)json_str, json_len,
                                             1, true);
-    mbedtls_platform_zeroize(json_str, json_len); free(json_str);
-    if (data_len < 0) { mbedtls_platform_zeroize(h2_buf, json_len + 512); free(h2_buf); return -1; }
+    WIPE_FREE(json_str, json_len);
+    if (data_len < 0) { WIPE_FREE(h2_buf, json_len + 512); return -1; }
     h2_pos += data_len;
 
     /* Encrypt and send as one Noise frame */
     if (noise_send(ml, noise, h2_buf, h2_pos) < 0) {
-        mbedtls_platform_zeroize(h2_buf, json_len + 512); free(h2_buf);
+        WIPE_FREE(h2_buf, json_len + 512);
         return -1;
     }
-    mbedtls_platform_zeroize(h2_buf, json_len + 512); free(h2_buf);
+    WIPE_FREE(h2_buf, json_len + 512);
 
     int64_t t_reg_sent = esp_timer_get_time();
-    ESP_LOGI(TAG, "RegisterRequest sent (%d H2 bytes) [TIMING] send: %lld ms",
-             h2_pos, (t_reg_sent - t_reg_start) / 1000);
+    ESP_LOGI(TAG, "RegisterRequest sent (%d H2 bytes) [TIMING] send: %ld ms",
+             h2_pos, (long)((t_reg_sent - t_reg_start) / 1000));
+
+    if (followup) coord_set_rcv_timeout(ml, ML_LOGIN_FOLLOWUP_WAIT_MS);
 
     /* Read RegisterResponse - accumulate all Noise frames into H2 buffer first,
      * then parse H2 frames (same pattern as MapResponse). */
@@ -1677,6 +1407,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
 
         fpos += f_len;
     }
+    (void)got_end_stream;  /* Currently unused for completion detection (suppress -Wunused-but-set-variable) */
     free(h2_resp);
 
     /* Send connection-level WINDOW_UPDATE for RegisterResponse.
@@ -1690,8 +1421,12 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     ESP_LOGI(TAG, "RegisterResponse: %d bytes total data", (int)resp_total);
 
     if (resp_total == 0) {
-        ESP_LOGW(TAG, "No DATA frame in RegisterResponse");
         free(resp_buf);
+        if (followup) {
+            ESP_LOGI(TAG, "Still waiting for the login");
+            return ML_REG_PENDING;
+        }
+        ESP_LOGW(TAG, "No DATA frame in RegisterResponse");
         /* Not fatal - server may just return headers-only 200 */
         return 0;
     }
@@ -1709,6 +1444,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         hexbuf[dump * 3] = '\0';
         ESP_LOGI(TAG, "RegisterResponse first %d bytes (hex): %s", dump, hexbuf);
     }
+
 
     /* Find start of JSON - skip any binary prefix */
     char *parse_start = (char *)json_data;
@@ -1745,109 +1481,60 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     parse_start[parse_len] = saved;
     free(resp_buf);
 
-    /* Check the RegisterResponse status fields the reference client acts on.
-     *
-     * The status fields the reference ACTS ON (direct.go:883-931) are:
-     *
-     *   resp.Error          -> fatal; "if non-empty, other status fields
-     *                          should be ignored" (tailcfg.go:1359)
-     *   resp.NodeKeyExpired -> node key must be replaced
-     *   resp.AuthURL        -> authorization pending, not yet usable
-     *   resp.User.ID        -> DISPLAY ONLY, copied into persist.UserProfile
-     *
-     * (It also handles resp.NodeKeySignature for tailnet lock, which microlink
-     * does not implement, and logs resp.MachineAuthorized.)
-     *
-     * This previously errored on `User.ID == 0 && User.DisplayName == ""`,
-     * which is not a health signal in either half:
-     *
-     *   - User.DisplayName is documented as an OVERRIDE - "if non-empty
-     *     overrides Login field" (tailcfg.go:271). Empty is the normal case;
-     *     the reference reads the real name from resp.Login.DisplayName.
-     *   - A node with no bound user is legitimate. Auth-key registrations,
-     *     and tag-owned nodes in particular, are owned by a tag rather than
-     *     a user, so User.ID == 0 is expected rather than exceptional.
-     *
-     * Observed on a healthy ESP32-S3: a tag-owned node registered by auth key
-     * logged this as ESP_LOGE on every boot while holding a valid address,
-     * exchanging map updates and passing traffic. */
-    {
-        cJSON *err_j = cJSON_GetObjectItem(resp_json, "Error");
-        if (err_j && cJSON_IsString(err_j) && err_j->valuestring && *err_j->valuestring) {
-            ESP_LOGE(TAG, "RegisterResponse.Error: %s", err_j->valuestring);
-            ESP_LOGE(TAG, "  Registration was refused by the control plane. "
-                          "Check the auth_key is valid and not expired.");
-            cJSON_Delete(resp_json);
-            return -1;
-        }
+    /* The control plane reports auth problems in-band: a non-empty Error or
+     * MachineAuthorized=false means the auth key was rejected (expired,
+     * revoked, or pending approval). Without this check a rejected
+     * registration looks like success and the client spins in the reconnect
+     * loop with no way for the host app to tell the user. Return
+     * ML_REG_AUTH_FAILED so the coordinator can raise ML_STATE_AUTH_FAILED. */
+    cJSON *reg_err = cJSON_GetObjectItem(resp_json, "Error");
+    if (reg_err && cJSON_IsString(reg_err) && reg_err->valuestring[0]) {
+        ESP_LOGE(TAG, "Registration rejected by control plane: %s", reg_err->valuestring);
+        cJSON_Delete(resp_json);
+        set_auth_url(ml, NULL);   /* e.g. an expired login: start over */
+        return ML_REG_AUTH_FAILED;
+    }
+    cJSON *authorized = cJSON_GetObjectItem(resp_json, "MachineAuthorized");
+    bool is_authorized = authorized && cJSON_IsTrue(authorized);
 
-        cJSON *exp_j = cJSON_GetObjectItem(resp_json, "NodeKeyExpired");
-        if (exp_j && cJSON_IsTrue(exp_j)) {
-            /* The reference regenerates the node key and re-registers
-             * (direct.go:890-897, regen=true). Same here: the auth key from
-             * the config is still at hand, so the new key is registered with
-             * it on the next attempt. A reusable key, or a single-use key
-             * that is still unused, gets the device back; an exhausted one
-             * fails that attempt with RegisterResponse.Error, which is the
-             * right message then. Used to be fatal ("run factory reset"). */
-            cJSON_Delete(resp_json);
-            ml_rotate_node_key(ml);
-            if (ml->wg_netif != NULL) {
-                /* Expired while running: the WireGuard interface and the DERP
-                 * session hold the old key and cannot be re-keyed in place.
-                 * The application restarts the instance. */
-                ESP_LOGW(TAG, "RegisterResponse.NodeKeyExpired - the node key expired while running; "
-                              "a new one is saved, the instance has to be restarted");
-                ml->restart_requested = true;
-                return -1;
-            }
-            ESP_LOGW(TAG, "RegisterResponse.NodeKeyExpired - the node key expired; "
-                          "re-registering with a new one using the auth key");
-            return -1;   /* -> COORD_RECONNECTING -> register again */
-        }
-
-        cJSON *url_j = cJSON_GetObjectItem(resp_json, "AuthURL");
-        if (url_j && cJSON_IsString(url_j) && url_j->valuestring && *url_j->valuestring) {
-            ESP_LOGW(TAG, "RegisterResponse.AuthURL set - authorization is pending. "
-                          "Approve this node at: %s", url_j->valuestring);
-        }
-
-        /* Identity, for logging only. ID from User, name from Login (with the
-         * User.DisplayName override applied if present) - as the reference does. */
-        cJSON *user  = cJSON_GetObjectItem(resp_json, "User");
-        cJSON *login = cJSON_GetObjectItem(resp_json, "Login");
-        int id_val = 0;
-        const char *name_val = "";
-        if (user) {
-            cJSON *id_j = cJSON_GetObjectItem(user, "ID");
-            if (id_j && cJSON_IsNumber(id_j)) id_val = id_j->valueint;
-        }
-        if (login) {
-            cJSON *n = cJSON_GetObjectItem(login, "DisplayName");
-            if (!n || !cJSON_IsString(n) || !n->valuestring || !*n->valuestring)
-                n = cJSON_GetObjectItem(login, "LoginName");
-            if (n && cJSON_IsString(n) && n->valuestring) name_val = n->valuestring;
-        }
-        if (user) {   /* User.DisplayName overrides Login when non-empty */
-            cJSON *dn = cJSON_GetObjectItem(user, "DisplayName");
-            if (dn && cJSON_IsString(dn) && dn->valuestring && *dn->valuestring)
-                name_val = dn->valuestring;
-        }
-        ml->register_user_id = id_val;
-        strlcpy(ml->register_user_name, name_val, sizeof ml->register_user_name);
-
-        if (id_val > 0 || *name_val) {
-            ESP_LOGI(TAG, "Registered as User.ID=%d \"%s\"", id_val, name_val);
+    /* Interactive login (no auth key): the server sends the URL the user
+     * must open, as Tailscale's direct.go handles resp.AuthURL. */
+    cJSON *auth_url = cJSON_GetObjectItem(resp_json, "AuthURL");
+    if (!is_authorized && cJSON_IsString(auth_url) && auth_url->valuestring[0]) {
+        int rc;
+        if (!auth_url_ok(auth_url->valuestring)) {
+            ESP_LOGE(TAG, "Control plane sent an unusable login URL (%u bytes)",
+                     (unsigned)strlen(auth_url->valuestring));
+            set_auth_url(ml, NULL);
+            rc = ML_REG_AUTH_FAILED;
+        } else if (strcmp(ml->auth_url, auth_url->valuestring) != 0) {
+            set_auth_url(ml, auth_url->valuestring);
+            rc = ML_REG_NEEDS_LOGIN;
         } else {
-            /* Normal for auth-key and tag-owned registrations. */
-            ESP_LOGI(TAG, "Registered (no bound user - auth-key or tag-owned node)");
+            rc = ML_REG_PENDING;
         }
+        cJSON_Delete(resp_json);
+        return rc;
+    }
+    if (authorized && cJSON_IsFalse(authorized)) {
+        cJSON_Delete(resp_json);
+        if (followup) {
+            ESP_LOGI(TAG, "Login not completed yet");
+            return ML_REG_PENDING;
+        }
+        ESP_LOGE(TAG, "Registration not authorized by control plane");
+        return ML_REG_AUTH_FAILED;
+    }
+    if (followup) {
+        ESP_LOGI(TAG, "Interactive login complete");
+        set_auth_url(ml, NULL);
     }
 
     /* Extract our VPN IP from Node.Addresses */
     cJSON *node = cJSON_GetObjectItem(resp_json, "Node");
     if (node) {
         cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
+        if (addresses && addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
         if (addresses && cJSON_GetArraySize(addresses) > 0) {
             const char *addr = cJSON_GetArrayItem(addresses, 0)->valuestring;
             if (addr) {
@@ -1862,32 +1549,33 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         }
         /* Parse self-node DERP region — try modern HomeDERP (int) first,
          * then fall back to legacy DERP string (format: "127.3.3.40:REGION") */
-        /* Parse self-Node.HomeDERP just for logging — this field is only the
-         * control plane's echo of whatever PreferredDERP we sent in our last
-         * MapRequest (see tailscale Go semantics). We do NOT overwrite the
-         * locally configured default region (ml->derp_region_default) from it,
-         * because the configured value is what the user picked in /tailscale. */
         cJSON *home_derp = cJSON_GetObjectItem(node, "HomeDERP");
         if (home_derp && cJSON_IsNumber(home_derp) && home_derp->valueint > 0) {
-            uint16_t echo = (uint16_t)home_derp->valueint;
-            ESP_LOGI(TAG, "Server-echoed HomeDERP: %d (our PreferredDERP, not a separate suggestion)", echo);
-            if (ml->derp_home_region == 0) ml->derp_home_region = echo;
+            ml->derp_home_region = (uint16_t)home_derp->valueint;
+            ESP_LOGI(TAG, "Home DERP region: %d (from server, HomeDERP)", ml->derp_home_region);
         } else {
             cJSON *self_derp = cJSON_GetObjectItem(node, "DERP");
             if (self_derp && self_derp->valuestring) {
-                ESP_LOGI(TAG, "Self-Node legacy DERP echo: %s", self_derp->valuestring);
+                ESP_LOGI(TAG, "Self-Node DERP: %s", self_derp->valuestring);
                 const char *colon = strrchr(self_derp->valuestring, ':');
                 if (colon) {
                     int region = atoi(colon + 1);
-                    if (region > 0 && ml->derp_home_region == 0) {
+                    if (region > 0) {
                         ml->derp_home_region = (uint16_t)region;
+                        ESP_LOGI(TAG, "Home DERP region: %d (from server, legacy DERP)", region);
                     }
                 }
             }
         }
-        /* Netcheck (RTT measurement) and the "no region known" fallback both
-         * need the DERPMap parsed first, so they run later — see the block
-         * right after `ESP_LOGI(TAG, "DERPMap: parsed %d regions", ...)`. */
+        /* esphome-tailcat: the netcheck pick wins over the echo of an older PreferredDERP. */
+        if (ml->netcheck_region && !ml->config.preferred_derp_region) {
+            ml->derp_home_region = ml->netcheck_region;
+        }
+        /* Fallback: if server didn't assign a DERP region, use our configured default */
+        if (ml->derp_home_region == 0) {
+            ml->derp_home_region = ML_DERP_REGION;
+            ESP_LOGI(TAG, "Home DERP region: %d (default)", ML_DERP_REGION);
+        }
         cJSON *self_key = cJSON_GetObjectItem(node, "Key");
         if (self_key && self_key->valuestring) {
             ESP_LOGI(TAG, "Self-Node Key (from server): %s", self_key->valuestring);
@@ -1900,7 +1588,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     cJSON_Delete(resp_json);
 
     int64_t t_reg_done = esp_timer_get_time();
-    ESP_LOGI(TAG, "[TIMING] Register total: %lld ms", (t_reg_done - t_reg_start) / 1000);
+    ESP_LOGI(TAG, "[TIMING] Register total: %ld ms", (long)((t_reg_done - t_reg_start) / 1000));
 
     return 0;
 }
@@ -1909,36 +1597,33 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
  * State: FETCH_PEERS - Send MapRequest, parse MapResponse
  * ========================================================================== */
 
-/* Defined below with the long-poll reader; both map paths share one framed stream. */
-static bool lp_acc_append(microlink_t *ml, const uint8_t *data, size_t len);
-
-/* #48: set while a peer list is fed to parse_peers_from_map_response() one
- * element at a time (small-RAM mode), to keep its per-list log lines from
- * repeating for every peer. Coord task only. */
-static bool s_peers_sliced;
+static void log_map_health(cJSON *root);
 
 static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
     /* Try all field names used by Tailscale (copied from v1 lines 3176-3184):
      *   "Peers"        - Full peer list (initial Stream=false response)
      *   "PeersChanged" - Incremental updates (Stream=true long-poll)
      *   "peers"        - Lowercase fallback */
-    /* A full "Peers" list is authoritative: the control plane expresses ACL
-     * revocation by OMITTING a peer, never by sending PeersRemoved (#32).
-     * "PeersChanged" is incremental — present entries only, no omission
-     * semantics — so it must not trigger the sweep below. */
-    bool authoritative = false;
+    static uint32_t s_netmap_gen = 0;
+    bool full_list = false;          /* "Peers" = complete set; "PeersChanged" = delta */
+    bool dropped_any = false;
+    uint32_t gen = 0;
     cJSON *peers = cJSON_GetObjectItem(root, "Peers");
-    if (peers) authoritative = true;
+    if (peers && cJSON_IsArray(peers)) {
+        full_list = true;
+    }
     if (!peers) {
         peers = cJSON_GetObjectItem(root, "PeersChanged");
-        if (peers && !s_peers_sliced) ESP_LOGI(TAG, "Using 'PeersChanged' field for peer list");
+        if (peers) ESP_LOGI(TAG, "Using 'PeersChanged' field for peer list");
     }
     if (!peers) {
         peers = cJSON_GetObjectItem(root, "peers");
-        if (peers) {
-            authoritative = true;
-            ESP_LOGI(TAG, "Using 'peers' (lowercase) field for peer list");
-        }
+        if (peers) ESP_LOGI(TAG, "Using 'peers' (lowercase) field for peer list");
+        if (peers && cJSON_IsArray(peers)) full_list = true;
+    }
+    if (full_list) {
+        gen = ++s_netmap_gen;
+        if (gen == 0) gen = ++s_netmap_gen;   /* 0 means "delta" */
     }
     if (!peers || !cJSON_IsArray(peers)) {
         /* Normal for delta updates (PeersRemoved, PeersChangedPatch only) */
@@ -1946,22 +1631,24 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
     }
 
     int count = cJSON_GetArraySize(peers);
-    if (!s_peers_sliced) ESP_LOGI(TAG, "MapResponse: %d peers", count);
+    ESP_LOGI(TAG, "MapResponse: %d peers", count);
 
     cJSON *peer;
     cJSON_ArrayForEach(peer, peers) {
         /* Allocate peer update (freed by wg_mgr after processing) */
         ml_peer_update_t *update = ml_psram_calloc(1, sizeof(ml_peer_update_t));
-        if (!update) continue;
+        if (!update) {
+            dropped_any = true;   /* an unqueued peer must not be swept as stale */
+            continue;
+        }
 
         update->action = ML_PEER_ADD;
+        update->netmap_gen = gen;
 
-        /* NodeID — Tailscale int64 wire ID. Needed so PeersChangedPatch
-         * deltas (which key off ID, not nodekey) can find the peer slot. */
-        cJSON *id_item = cJSON_GetObjectItem(peer, "ID");
-        if (id_item && cJSON_IsNumber(id_item)) {
-            update->has_node_id = true;
-            update->node_id = (uint64_t)(int64_t)id_item->valuedouble;
+        /* tailcfg NodeID - PeersRemoved / PeersChangedPatch refer to peers by it */
+        cJSON *node_id = cJSON_GetObjectItem(peer, "ID");
+        if (node_id && cJSON_IsNumber(node_id)) {
+            update->node_id = (int64_t)node_id->valuedouble;
         }
 
         /* Hostname */
@@ -1977,12 +1664,19 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
 
         /* NodeKey: "nodekey:HEX..." */
         cJSON *key = cJSON_GetObjectItem(peer, "Key");
-        const char *node_hex = (key && key->valuestring) ? key->valuestring : NULL;
-        if (node_hex && strncmp(node_hex, "nodekey:", 8) == 0) node_hex += 8;
-        if (hex_to_bytes(node_hex, update->public_key, 32) != 32) {
-            ESP_LOGW(TAG, "peer with malformed node key skipped");
-            free(update);
-            continue;
+        if (key && key->valuestring) {
+            const char *hex = key->valuestring;
+            if (strncmp(hex, "nodekey:", 8) == 0) hex += 8;
+            update->key_valid = parse_key32(hex, update->public_key);
+            if (!update->key_valid) {
+                /* Installing it would give the peer an all-zero key. Drop
+                 * the record and keep whatever entry we already have
+                 * (dropped_any also stops the full-list sweep evicting it). */
+                ESP_LOGW(TAG, "  Peer with malformed Key ignored");
+                free(update);
+                dropped_any = true;
+                continue;
+            }
         }
 
         /* DiscoKey: "discokey:HEX..." */
@@ -1990,15 +1684,12 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
         if (disco && disco->valuestring) {
             const char *hex = disco->valuestring;
             if (strncmp(hex, "discokey:", 9) == 0) hex += 9;
-            if (hex_to_bytes(hex, update->disco_key, 32) != 32) {
-                ESP_LOGW(TAG, "peer with malformed disco key skipped");
-                free(update);
-                continue;
-            }
+            update->disco_valid = parse_key32(hex, update->disco_key);
         }
 
         /* VPN IP from Addresses */
         cJSON *addresses = cJSON_GetObjectItem(peer, "Addresses");
+        if (addresses) update->has_ip6 = addresses_ip6(addresses, update->vpn_ip6);
         if (addresses && cJSON_GetArraySize(addresses) > 0) {
             const char *addr = cJSON_GetArrayItem(addresses, 0)->valuestring;
             if (addr) {
@@ -2009,6 +1700,12 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
                 }
             }
         }
+
+        /* Online is the control plane's own liveness view. A full peer record
+         * always settles it — absent means "not reported", which we take as
+         * offline rather than assuming reachable. */
+        update->online = cJSON_IsTrue(cJSON_GetObjectItem(peer, "Online"));
+        update->online_valid = true;
 
         /* DERP region — try modern HomeDERP (int) first, then legacy DERP string */
         cJSON *peer_home_derp = cJSON_GetObjectItem(peer, "HomeDERP");
@@ -2047,110 +1744,45 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
             update->endpoint_count = ep_count;
         }
 
-        /* Online — Tailscale netmap Node.Online tri-state pointer. Present
-         * as a JSON bool only when the control plane reports a definitive
-         * state; absent for unknown/historical nodes. */
-        cJSON *online_item = cJSON_GetObjectItem(peer, "Online");
-        if (online_item && (cJSON_IsTrue(online_item) || cJSON_IsFalse(online_item))) {
-            update->has_online = true;
-            update->online = cJSON_IsTrue(online_item);
-        }
-
-        /* AllowedIPs — Tailscale's control plane lists every prefix the peer
-         * is authorised to claim. We pick three categories out of it:
-         *   - "0.0.0.0/0"          → peer offers exit-node (admin-approved)
-         *   - the peer's own /32   → ignored (it's already the vpn_ip)
-         *   - everything else      → subnet-router advertisements (e.g.
-         *                            192.168.50.0/24 from a home gateway peer);
-         *                            stored for the accept-routes feature. */
-        cJSON *aips = cJSON_GetObjectItem(peer, "AllowedIPs");
-        if (aips && cJSON_IsArray(aips)) {
-            cJSON *aip;
-            cJSON_ArrayForEach(aip, aips) {
-                const char *s = aip ? aip->valuestring : NULL;
-                if (!s) continue;
-                if (strcmp(s, "0.0.0.0/0") == 0) {
-                    update->is_exit_node = true;
-                    continue;
-                }
-                unsigned a, b, c, d, n;
-                if (sscanf(s, "%u.%u.%u.%u/%u", &a, &b, &c, &d, &n) != 5) continue;
-                if (a > 255 || b > 255 || c > 255 || d > 255 || n > 32) continue;
-                uint32_t net = (a << 24) | (b << 16) | (c << 8) | d;
-                /* Skip CGNAT-range /32s and /N — those are peer-self IPs. */
-                if ((net & 0xFFC00000UL) == 0x64400000UL) continue;
-                if (update->subnet_route_count < MICROLINK_MAX_PEER_ROUTES) {
-                    update->subnet_routes[update->subnet_route_count].network = net;
-                    update->subnet_routes[update->subnet_route_count].prefix_len = (uint8_t)n;
-                    update->subnet_route_count++;
-                }
-            }
-        }
-
         char ip_str[16];
         microlink_ip_to_str(update->vpn_ip, ip_str);
-        ESP_LOGI(TAG, "  Peer: %s (%s) derp=%d eps=%d exit=%d",
-                 update->hostname, ip_str, update->derp_region,
-                 update->endpoint_count, update->is_exit_node);
+        ESP_LOGI(TAG, "  Peer: %s (%s) derp=%d eps=%d",
+                 update->hostname, ip_str, update->derp_region, update->endpoint_count);
 
         /* Send to wg_mgr task via queue */
+        ml_wg_mgr_wake(ml);   /* drain while we parse: the queue can fill on big maps */
         if (xQueueSend(ml->peer_update_queue, &update, pdMS_TO_TICKS(100)) != pdTRUE) {
             ESP_LOGW(TAG, "Peer update queue full, dropping %s", update->hostname);
             free(update);
+            dropped_any = true;
         }
     }
 
-    /* #32 sweep: any table entry whose nodekey is absent from an
-     * authoritative list gets queued for removal. This is what makes ACL
-     * revocation (and any other silent omission — e.g. NVS-cached peers
-     * from a previous control plane) actually reach the device. Queued
-     * AFTER the adds above, so listed peers are updated first and only
-     * true leftovers are removed. */
-    if (authoritative) {
-        int swept = 0;
-        for (int i = 0; i < ML_MAX_PEERS; i++) {
-            if (!ml->peers[i].active) continue;
-            if (ml->peers[i].kind != ML_PEER_KIND_TAILNET) continue;   /* esphome-tailcat */
-
-            bool present = false;
-            cJSON *pj;
-            cJSON_ArrayForEach(pj, peers) {
-                cJSON *k = cJSON_GetObjectItem(pj, "Key");
-                if (!k || !k->valuestring) continue;
-                const char *hex = k->valuestring;
-                if (strncmp(hex, "nodekey:", 8) == 0) hex += 8;
-                uint8_t key[32];
-                if (hex_to_bytes(hex, key, 32) != 32) continue;
-                if (memcmp(key, ml->peers[i].public_key, 32) == 0) {
-                    present = true;
-                    break;
+    /* After a COMPLETE peer list, tell wg_mgr to drop every peer that wasn't
+     * in it (removed/revoked nodes, stale NVS-cached peers). Skipped if any
+     * add was dropped, so a full queue can never evict a live peer. */
+    if (full_list) {
+        if (dropped_any) {
+            ESP_LOGW(TAG, "Full peer list partially queued; skipping stale-peer sweep");
+        } else {
+            ml_peer_update_t *done = ml_psram_calloc(1, sizeof(ml_peer_update_t));
+            if (done) {
+                done->action = ML_PEER_SYNC_DONE;
+                done->netmap_gen = gen;
+                ml_wg_mgr_wake(ml);   /* drain while we parse: the queue can fill on big maps */
+                if (xQueueSend(ml->peer_update_queue, &done, pdMS_TO_TICKS(500)) != pdTRUE) {
+                    free(done);
                 }
             }
-            if (present) continue;
-
-            ml_peer_update_t *rm = ml_psram_calloc(1, sizeof(ml_peer_update_t));
-            if (!rm) continue;
-            rm->action = ML_PEER_REMOVE;
-            memcpy(rm->public_key, ml->peers[i].public_key, 32);
-            ESP_LOGI(TAG, "Peer sweep: %s not in authoritative netmap — removing",
-                     ml->peers[i].hostname);
-            if (xQueueSend(ml->peer_update_queue, &rm, pdMS_TO_TICKS(100)) != pdTRUE) {
-                free(rm);
-            } else {
-                swept++;
-            }
-        }
-        if (swept > 0) {
-            ESP_LOGI(TAG, "Peer sweep: %d stale peer(s) removed", swept);
         }
     }
 
 check_removed:
-    /* Handle PeersRemoved (long-poll delta updates). Per tailcfg this is
-     * []NodeID — integers — and that is what both Tailscale and Headscale
-     * send ("PeersRemoved":[59]); the peer slot is resolved by node_id in
-     * wg_mgr (#42). A nodekey-string element is still accepted as a
-     * fallback, but no control plane is known to send that form. */
+    /* Handle PeersRemoved. Per tailcfg.MapResponse this is []NodeID (integers),
+     * which is what Tailscale and Headscale send ("PeersRemoved":[59]). The old
+     * code only accepted nodekey strings, so every removal was ignored and a
+     * deleted/revoked node kept WireGuard access until reboot. A nodekey string
+     * is still accepted as a fallback. */
     cJSON *removed = cJSON_GetObjectItem(root, "PeersRemoved");
     if (removed && cJSON_IsArray(removed)) {
         int rm_count = cJSON_GetArraySize(removed);
@@ -2158,22 +1790,23 @@ check_removed:
 
         cJSON *key_item;
         cJSON_ArrayForEach(key_item, removed) {
-            if (!cJSON_IsNumber(key_item) && !key_item->valuestring) continue;
+            bool is_id = cJSON_IsNumber(key_item);
+            if (!is_id && !(cJSON_IsString(key_item) && key_item->valuestring)) continue;
 
             ml_peer_update_t *update = ml_psram_calloc(1, sizeof(ml_peer_update_t));
             if (!update) continue;
 
             update->action = ML_PEER_REMOVE;
-
-            if (cJSON_IsNumber(key_item)) {
-                update->has_node_id = true;
-                update->node_id = (uint64_t)(int64_t)key_item->valuedouble;
-                ESP_LOGI(TAG, "  Remove peer: NodeID=%llu",
-                         (unsigned long long)update->node_id);
+            if (is_id) {
+                update->node_id = (int64_t)key_item->valuedouble;
+                char id_str[21];
+                ESP_LOGI(TAG, "  Remove peer: NodeID %s", i64_to_str(id_str, update->node_id));
             } else {
                 const char *hex = key_item->valuestring;
                 if (strncmp(hex, "nodekey:", 8) == 0) hex += 8;
-                if (hex_to_bytes(hex, update->public_key, 32) != 32) {
+                update->key_valid = parse_key32(hex, update->public_key);
+                if (!update->key_valid) {
+                    ESP_LOGW(TAG, "  PeersRemoved entry with malformed key ignored");
                     free(update);
                     continue;
                 }
@@ -2182,88 +1815,103 @@ check_removed:
                          update->public_key[2], update->public_key[3]);
             }
 
+            ml_wg_mgr_wake(ml);   /* drain while we parse: the queue can fill on big maps */
             if (xQueueSend(ml->peer_update_queue, &update, pdMS_TO_TICKS(100)) != pdTRUE) {
                 free(update);
             }
         }
     }
 
-    /* Handle PeersChangedPatch — lightweight endpoint-only updates */
-    /* PeersChangedPatch is a JSON ARRAY of PeerChange objects per Tailscale
-     * spec (tailcfg.PeerChange). Each element identifies the peer by NodeID
-     * (always present) and optionally Key (only on key rotation). The Online
-     * field holds the netmap liveness flag. */
+    /* Handle PeersChangedPatch: per tailcfg this is []*PeerChange, each keyed
+     * by NodeID with optional DERPRegion / Endpoints / Online / Key / DiscoKey.
+     * (The old code parsed it as an object keyed by nodekey, so every patch -
+     * including online/offline transitions and key rotations - was ignored.) */
     cJSON *patches = cJSON_GetObjectItem(root, "PeersChangedPatch");
     if (patches && cJSON_IsArray(patches)) {
-        ESP_LOGI(TAG, "PeersChangedPatch: %d delta(s)", cJSON_GetArraySize(patches));
+        ESP_LOGI(TAG, "PeersChangedPatch: %d changes", cJSON_GetArraySize(patches));
         cJSON *patch;
         cJSON_ArrayForEach(patch, patches) {
-            if (!cJSON_IsObject(patch)) continue;
+            if (cJSON_IsObject(patch)) {
+                cJSON *pid = cJSON_GetObjectItem(patch, "NodeID");
+                if (!pid || !cJSON_IsNumber(pid)) continue;
+                ml_peer_update_t *update = ml_psram_calloc(1, sizeof(ml_peer_update_t));
+                if (update) {
+                    update->action = ML_PEER_UPDATE_ENDPOINT;
+                    update->node_id = (int64_t)pid->valuedouble;
 
-            ml_peer_update_t *update = ml_psram_calloc(1, sizeof(ml_peer_update_t));
-            if (!update) continue;
-            update->action = ML_PEER_UPDATE_ENDPOINT;
-
-            /* NodeID is the primary peer key in PeersChangedPatch. */
-            cJSON *id_item = cJSON_GetObjectItem(patch, "NodeID");
-            if (id_item && cJSON_IsNumber(id_item)) {
-                update->has_node_id = true;
-                update->node_id = (uint64_t)(int64_t)id_item->valuedouble;
-            }
-
-            /* Key (nodekey) — only sent when the peer rotates keys. */
-            cJSON *key_item = cJSON_GetObjectItem(patch, "Key");
-            if (key_item && key_item->valuestring) {
-                const char *hex = key_item->valuestring;
-                if (strncmp(hex, "nodekey:", 8) == 0) hex += 8;
-                if (hex_to_bytes(hex, update->public_key, 32) != 32) {
-                    free(update);
-                    continue;
-                }
-            }
-
-            /* DERP region. */
-            cJSON *patch_derp_region = cJSON_GetObjectItem(patch, "DERPRegion");
-            if (patch_derp_region && cJSON_IsNumber(patch_derp_region) && patch_derp_region->valueint > 0) {
-                update->derp_region = (uint16_t)patch_derp_region->valueint;
-            }
-
-            /* Endpoints — netip.AddrPort array, rendered as "ip:port" strings. */
-            cJSON *endpoints = cJSON_GetObjectItem(patch, "Endpoints");
-            if (endpoints && cJSON_IsArray(endpoints)) {
-                int ep_count = 0;
-                cJSON *ep;
-                cJSON_ArrayForEach(ep, endpoints) {
-                    if (ep_count >= ML_MAX_ENDPOINTS) break;
-                    if (ep->valuestring) {
-                        unsigned ea, eb, ec, ed, eport;
-                        if (sscanf(ep->valuestring, "%u.%u.%u.%u:%u",
-                                   &ea, &eb, &ec, &ed, &eport) == 5) {
-                            update->endpoints[ep_count].ip =
-                                (ea << 24) | (eb << 16) | (ec << 8) | ed;
-                            update->endpoints[ep_count].port = (uint16_t)eport;
-                            update->endpoints[ep_count].is_ipv6 = false;
-                            ep_count++;
+                    cJSON *pkey = cJSON_GetObjectItem(patch, "Key");
+                    if (pkey && cJSON_IsString(pkey) && pkey->valuestring) {
+                        const char *hex = pkey->valuestring;
+                        if (strncmp(hex, "nodekey:", 8) == 0) hex += 8;
+                        update->key_valid = parse_key32(hex, update->public_key);
+                        if (!update->key_valid) {
+                            ESP_LOGW(TAG, "  Patch with malformed Key: key change ignored");
                         }
                     }
+                    cJSON *pdisco = cJSON_GetObjectItem(patch, "DiscoKey");
+                    if (pdisco && cJSON_IsString(pdisco) && pdisco->valuestring) {
+                        const char *hex = pdisco->valuestring;
+                        if (strncmp(hex, "discokey:", 9) == 0) hex += 9;
+                        update->disco_valid = parse_key32(hex, update->disco_key);
+                    }
+
+                    /* Liveness transitions arrive here on the long-poll stream,
+                     * so this is what keeps Online fresh between full peer
+                     * lists. A patch is partial — an absent field means
+                     * "unchanged", not "offline". */
+                    cJSON *patch_online = cJSON_GetObjectItem(patch, "Online");
+                    if (patch_online) {
+                        update->online = cJSON_IsTrue(patch_online);
+                        update->online_valid = true;
+                    }
+
+                    /* Parse DERP region if present — try DERPRegion (int) first,
+                     * then legacy DERP string */
+                    cJSON *patch_derp_region = cJSON_GetObjectItem(patch, "DERPRegion");
+                    if (patch_derp_region && cJSON_IsNumber(patch_derp_region) && patch_derp_region->valueint > 0) {
+                        update->derp_region = (uint16_t)patch_derp_region->valueint;
+                    } else {
+                        cJSON *derp = cJSON_GetObjectItem(patch, "DERP");
+                        if (derp && derp->valuestring) {
+                            unsigned dr;
+                            if (sscanf(derp->valuestring, "127.3.3.40:%u", &dr) == 1) {
+                                update->derp_region = (uint16_t)dr;
+                            }
+                        }
+                    }
+
+                    /* Parse endpoints if present */
+                    cJSON *endpoints = cJSON_GetObjectItem(patch, "Endpoints");
+                    if (endpoints) {
+                        int ep_count = 0;
+                        cJSON *ep;
+                        cJSON_ArrayForEach(ep, endpoints) {
+                            if (ep_count >= ML_MAX_ENDPOINTS) break;
+                            if (ep->valuestring) {
+                                unsigned ea, eb, ec, ed, eport;
+                                if (sscanf(ep->valuestring, "%u.%u.%u.%u:%u",
+                                           &ea, &eb, &ec, &ed, &eport) == 5) {
+                                    update->endpoints[ep_count].ip =
+                                        (ea << 24) | (eb << 16) | (ec << 8) | ed;
+                                    update->endpoints[ep_count].port = (uint16_t)eport;
+                                    update->endpoints[ep_count].is_ipv6 = false;
+                                    ep_count++;
+                                }
+                            }
+                        }
+                        update->endpoint_count = ep_count;
+                    }
+
+                    char id_str[21];
+                    ESP_LOGD(TAG, "  Patch peer: NodeID %s eps=%d key=%d disco=%d",
+                             i64_to_str(id_str, update->node_id), update->endpoint_count,
+                             update->key_valid, update->disco_valid);
+
+                    ml_wg_mgr_wake(ml);   /* drain while we parse: the queue can fill on big maps */
+                    if (xQueueSend(ml->peer_update_queue, &update, pdMS_TO_TICKS(100)) != pdTRUE) {
+                        free(update);
+                    }
                 }
-                update->endpoint_count = ep_count;
-            }
-
-            /* Online (*bool) — netmap liveness delta. */
-            cJSON *online_item = cJSON_GetObjectItem(patch, "Online");
-            if (online_item && (cJSON_IsTrue(online_item) || cJSON_IsFalse(online_item))) {
-                update->has_online = true;
-                update->online = cJSON_IsTrue(online_item);
-            }
-
-            ESP_LOGI(TAG, "  Patch: NodeID=%llu eps=%d derp=%d online=%s",
-                     (unsigned long long)update->node_id, update->endpoint_count,
-                     update->derp_region,
-                     update->has_online ? (update->online ? "true" : "false") : "-");
-
-            if (xQueueSend(ml->peer_update_queue, &update, pdMS_TO_TICKS(100)) != pdTRUE) {
-                free(update);
             }
         }
     }
@@ -2278,12 +1926,10 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
     cJSON *et_array = cJSON_AddArrayToObject(root, "EndpointTypes");
     if (!ep_array || !et_array) return 0;
 
-    /* LAN endpoint (WiFi STA) */
-    esp_netif_t *sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-    if (sta_netif) {
-        esp_netif_ip_info_t ip_info;
-        if (esp_netif_get_ip_info(sta_netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
-            uint32_t local_ip = ntohl(ip_info.ip.addr);
+    /* LAN endpoint (WiFi station or Ethernet) */
+    {
+        uint32_t local_ip;
+        if (ml_lan_ipv4(&local_ip)) {
             char ep_str[32];
             snprintf(ep_str, sizeof(ep_str), "%lu.%lu.%lu.%lu:%u",
                      (unsigned long)((local_ip >> 24) & 0xFF),
@@ -2343,23 +1989,108 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
     return count;
 }
 
-/* Parse the DERPMap (regions + nodes) out of a MapResponse and refresh the
- * netcheck / home-region selection. Shared by the non-streaming initial
- * fetch and the streaming long-poll path — Headscale >= 0.26 no longer
- * serves a netmap on non-streaming MapRequests, so the first (full)
- * MapResponse, DERPMap included, arrives on the long-poll stream instead.
- * No-op when the JSON carries no DERPMap. Returns true when at least one
- * region was parsed. */
-/* One region of a DERPMap into the next free ml->derp_regions[] slot. */
-static void derp_map_add_region(microlink_t *ml, cJSON *region_obj) {
-    if (ml->derp_region_count >= ML_MAX_DERP_REGIONS) return;
-    ml_derp_region_from_json(&ml->derp_regions[ml->derp_region_count], region_obj);
-    ml->derp_region_count++;
+/* Ingest the self-node info (VPN IP / HomeDERP / KeyExpiry / Expired) from
+ * a MapResponse. Shared parser called from both paths — the Stream=false
+ * one-shot fetch and the streaming_map_fetch initial netmap (extracted from
+ * do_fetch_peers). */
+static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
+    cJSON *node = cJSON_GetObjectItem(map_json, "Node");
+    if (!node) return;
+
+    /* Extract VPN IP if not already set */
+    if (ml->vpn_ip == 0) {
+        cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
+        if (addresses && addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
+        if (addresses && cJSON_GetArraySize(addresses) > 0) {
+            const char *addr = cJSON_GetArrayItem(addresses, 0)->valuestring;
+            if (addr) {
+                unsigned a, b, c, d;
+                if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
+                    ml->vpn_ip = (a << 24) | (b << 16) | (c << 8) | d;
+                    char ip_str[16];
+                    microlink_ip_to_str(ml->vpn_ip, ip_str);
+                    ESP_LOGI(TAG, "Our VPN IP: %s", ip_str);
+                }
+            }
+        }
+    }
+    /* Parse self-node DERP region — try modern HomeDERP (int) first,
+     * then fall back to legacy DERP string (format: "127.3.3.40:REGION") */
+    cJSON *home_derp = cJSON_GetObjectItem(node, "HomeDERP");
+    if (home_derp && cJSON_IsNumber(home_derp) && home_derp->valueint > 0) {
+        ml->derp_home_region = (uint16_t)home_derp->valueint;
+        ESP_LOGI(TAG, "Home DERP region: %d (from server, HomeDERP)", ml->derp_home_region);
+    } else {
+        cJSON *self_derp = cJSON_GetObjectItem(node, "DERP");
+        if (self_derp && self_derp->valuestring) {
+            ESP_LOGI(TAG, "Self-Node DERP: %s", self_derp->valuestring);
+            const char *colon = strrchr(self_derp->valuestring, ':');
+            if (colon) {
+                int region = atoi(colon + 1);
+                if (region > 0) {
+                    ml->derp_home_region = (uint16_t)region;
+                    ESP_LOGI(TAG, "Home DERP region: %d (from server, legacy DERP)", region);
+                }
+            }
+        }
+    }
+    /* esphome-tailcat: the netcheck pick wins over the echo of an older PreferredDERP. */
+    if (ml->netcheck_region && !ml->config.preferred_derp_region) {
+        ml->derp_home_region = ml->netcheck_region;
+    }
+    /* Fallback: if server didn't assign a DERP region, use our configured default */
+    if (ml->derp_home_region == 0) {
+        ml->derp_home_region = ML_DERP_REGION;
+        ESP_LOGI(TAG, "Home DERP region: %d (default)", ML_DERP_REGION);
+    }
+    cJSON *self_key = cJSON_GetObjectItem(node, "Key");
+    if (self_key && self_key->valuestring) {
+        ESP_LOGI(TAG, "Self-Node Key (server): %.40s...", self_key->valuestring);
+        char our_hex[65];
+        bytes_to_hex(ml->wg_public_key, 32, our_hex);
+        ESP_LOGI(TAG, "Our WG pubkey (local):  nodekey:%.32s...", our_hex);
+    }
+
+    /* Parse KeyExpiry (ISO 8601: "YYYY-MM-DDTHH:MM:SSZ") */
+    cJSON *key_expiry = cJSON_GetObjectItem(node, "KeyExpiry");
+    if (key_expiry && key_expiry->valuestring) {
+        int yr, mo, dy, hr, mn, sc;
+        if (sscanf(key_expiry->valuestring, "%d-%d-%dT%d:%d:%d",
+                   &yr, &mo, &dy, &hr, &mn, &sc) >= 6 &&
+            yr >= 1970 && yr <= 2200 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 &&
+            hr >= 0 && hr <= 23 && mn >= 0 && mn <= 59 && sc >= 0 && sc <= 60) {
+            /* Simple epoch calculation (approximate, no leap second) */
+            /* Days from year 1970 */
+            int64_t days = 0;
+            for (int y = 1970; y < yr; y++) {
+                days += (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 366 : 365;
+            }
+            static const int mdays[] = {0,31,28,31,30,31,30,31,31,30,31,30,31};
+            for (int m = 1; m < mo; m++) {
+                days += mdays[m];
+                if (m == 2 && (yr % 4 == 0 && (yr % 100 != 0 || yr % 400 == 0))) days++;
+            }
+            days += dy - 1;
+            ml->key_expiry_epoch = days * 86400 + hr * 3600 + mn * 60 + sc;
+            char epoch_str[21];
+            ESP_LOGI(TAG, "Key expiry: %s (epoch: %s)", key_expiry->valuestring,
+                     i64_to_str(epoch_str, ml->key_expiry_epoch));
+        }
+    }
+
+    /* Check Expired flag */
+    cJSON *expired = cJSON_GetObjectItem(node, "Expired");
+    if (expired && cJSON_IsTrue(expired)) {
+        ml->key_expired = true;
+        ESP_LOGW(TAG, "Node key is EXPIRED — re-registration needed");
+    } else {
+        ml->key_expired = false;
+    }
 }
 
-/* esphome-tailcat: one DERPMap region object into *r, so Tailcat's map (ml_tailcat.c) is
- * read by the same parser. Was the body of derp_map_add_region. */
-void ml_derp_region_from_json(ml_derp_region_t *r, cJSON *region_obj) {
+/* esphome-tailcat: one DERPMap region object into *r. Used for the tailnet's map below and
+ * for tailcat.dev's map (ml_tailcat_region.c). */
+void ml_derp_region_from_json(ml_derp_region_t *r, const cJSON *region_obj) {
     memset(r, 0, sizeof(*r));
 
     cJSON *rid = cJSON_GetObjectItem(region_obj, "RegionID");
@@ -2368,11 +2099,6 @@ void ml_derp_region_from_json(ml_derp_region_t *r, cJSON *region_obj) {
     cJSON *rcode = cJSON_GetObjectItem(region_obj, "RegionCode");
     if (rcode && rcode->valuestring) {
         strncpy(r->code, rcode->valuestring, sizeof(r->code) - 1);
-    }
-
-    cJSON *rname = cJSON_GetObjectItem(region_obj, "RegionName");
-    if (rname && rname->valuestring) {
-        strncpy(r->name, rname->valuestring, sizeof(r->name) - 1);
     }
 
     cJSON *avoid = cJSON_GetObjectItem(region_obj, "Avoid");
@@ -2414,466 +2140,68 @@ void ml_derp_region_from_json(ml_derp_region_t *r, cJSON *region_obj) {
             r->node_count++;
         }
     }
-
-    ESP_LOGI(TAG, "  DERP region %d (%s): %d nodes%s",
-             r->region_id, r->code, r->node_count,
-             r->avoid ? " [avoid]" : "");
-    for (int ni = 0; ni < r->node_count; ni++) {
-        ESP_LOGI(TAG, "    node: %s (v4=%s v6=%s stun=%d derp=%d%s)",
-                 r->nodes[ni].hostname,
-                 r->nodes[ni].ipv4[0] ? r->nodes[ni].ipv4 : "-",
-                 r->nodes[ni].ipv6[0] ? r->nodes[ni].ipv6 : "-",
-                 r->nodes[ni].stun_port ? r->nodes[ni].stun_port : 3478,
-                 r->nodes[ni].derp_port ? r->nodes[ni].derp_port : 443,
-                 r->nodes[ni].stun_only ? " stun-only" : "");
-    }
 }
 
-/* After the last region: log, refresh the netcheck measurements and apply the
- * home-region policy. */
-static bool derp_map_finish(microlink_t *ml) {
-    ESP_LOGI(TAG, "DERPMap: parsed %d regions", ml->derp_region_count);
-
-    /* Netcheck: measure RTT to every known DERP region via STUN (only with
-     * netcheck_override_enabled - without it nothing reads the result).
-     * Whether we then override the control-plane HomeDERP is gated
-     * by two policy knobs (microlink_config_t):
-     *   netcheck_override_enabled  — kill switch
-     *   netcheck_override_threshold_ms — stickiness of the region in
-     *       use once this run has picked one: leave it only for a
-     *       region at least N ms and a third faster. */
-    if (ml->derp_region_count > 0) {
-        /* The control plane re-sends the DERPMap on the stream (the first
-         * update after the initial map on Tailscale SaaS, every map on
-         * Headscale). The netcheck runs on this task and holds the stream
-         * for its whole sweep, so an unchanged map within half an hour
-         * reuses the last measurement - a changed one (regions added or
-         * removed, a region newly marked Avoid, node hostnames, ports or the
-         * STUN-only flag) still gets a fresh sweep: all of these decide
-         * which region the sweep may pick. */
-        uint32_t fp = 2166136261u;
-        for (int r = 0; r < ml->derp_region_count; r++) {
-            const ml_derp_region_t *reg = &ml->derp_regions[r];
-            fp = (fp ^ reg->region_id) * 16777619u;
-            fp = (fp ^ (reg->avoid ? 1u : 0u)) * 16777619u;
-            for (int j = 0; j < reg->node_count; j++) {
-                for (const char *c = reg->nodes[j].hostname; *c; c++) fp = (fp ^ (uint8_t)*c) * 16777619u;
-                fp = (fp ^ 0xFFu) * 16777619u;   /* end of hostname */
-                fp = (fp ^ reg->nodes[j].stun_port) * 16777619u;
-                fp = (fp ^ reg->nodes[j].derp_port) * 16777619u;
-                fp = (fp ^ (reg->nodes[j].stun_only ? 1u : 0u)) * 16777619u;
-            }
-        }
-        uint64_t now_ms = ml_get_time_ms();
-        uint16_t measured;
-        if (!ml->config.netcheck_override_enabled) {
-            /* Without the override nothing reads the measurement: the home
-             * region is derp_region or the built-in default, and the per-region
-             * latencies are only exposed by microlink_get_derp_rtts(), which
-             * the component does not call (the public endpoint comes
-             * from the STUN probe of the coordination task, not from this
-             * sweep). Skip it - one STUN probe per region on every connect,
-             * a few seconds at boot. */
-            measured = 0;
-        } else if (ml->derp_region_count == 1) {
-            /* One region (a self-hosted control plane with its embedded
-             * relay): there is nothing to choose between, and its STUN port
-             * is often not reachable at all - the sweep then ran its whole
-             * budget on every connect for a result that was never used. */
-            measured = ml->derp_regions[0].region_id;
-            ESP_LOGI(TAG, "DERPMap has a single region (%u) - no latency check needed", measured);
-        } else if (ml->netcheck_done_ms != 0 && fp == ml->netcheck_map_fp &&
-                   now_ms - ml->netcheck_done_ms < 30 * 60 * 1000ULL) {
-            measured = ml->netcheck_best;
-            ESP_LOGI(TAG, "DERPMap unchanged (%d regions) - keeping the netcheck from %lu s ago (best region %u)",
-                     ml->derp_region_count, (unsigned long)((now_ms - ml->netcheck_done_ms) / 1000), measured);
-        } else {
-            measured = ml_netcheck_pick_best_derp(ml);
-            if (measured != 0) {   /* 0 = nothing answered or stop requested: measure again next time */
-                ml->netcheck_map_fp = fp;
-                ml->netcheck_done_ms = ml_get_time_ms();
-                ml->netcheck_best = measured;
-            }
-        }
-        uint16_t cp = ml->derp_region_default;
-        /* Compare with the region in use NOW (the configured default before
-         * the first pick), not with the default every time: two regions that
-         * both beat the default by more than the threshold used to be picked
-         * alternately from netmap to netmap, each pick a relay reconnect
-         * (Csontikka/microlink 7a099c1). */
-        uint16_t cur = ml->derp_home_region ? ml->derp_home_region : cp;
-
-        if (!ml->config.netcheck_override_enabled) {
-            ESP_LOGI(TAG, "Netcheck override disabled by config — no latency check, home DERP stays %u (%s)", cur,
-                     ml->config.preferred_derp_region ? "set in config" : "built-in default");
-        } else if (measured > 0 && measured != cur) {
-            /* Look up RTTs from ml->derp_rtt_ms (aligned with derp_regions[]). */
-            uint16_t measured_rtt = 0, cur_rtt = 0;
-            bool cur_in_map = false, cur_usable = true;
-            for (int r = 0; r < ml->derp_region_count; r++) {
-                if (ml->derp_regions[r].region_id == measured) measured_rtt = ml->derp_rtt_ms[r];
-                if (ml->derp_regions[r].region_id == cur) {
-                    cur_rtt = ml->derp_rtt_ms[r];
-                    cur_in_map = true;
-                    cur_usable = ml_netcheck_region_can_be_home(&ml->derp_regions[r]);
-                }
-            }
-            /* The rule of the reference client (net/netcheck,
-             * addReportHistoryAndSetPreferredDERP). The first pick takes the
-             * fastest region as it is: `cur` is then only the built-in
-             * default or what an earlier boot had announced, nothing this
-             * run chose. After that the region in use is sticky, see
-             * ml_netcheck_keep_current(). */
-            bool first_pick = !ml->netcheck_home_picked;
-            /* A region the control plane has dropped from the map is gone even
-             * while the old relay connection is still open: peers can no longer
-             * look it up, so it must not hold the home region.
-             * The same goes for one that may no longer be a home region -
-             * the control plane now marks it Avoid, or its nodes have become
-             * STUN-only: the sweep no longer offers it, and being the region
-             * in use must not keep it either (#92). */
-            bool cur_reachable = cur_in_map && cur_usable && (cur_rtt > 0 || ml->derp.connected);
-            uint32_t min_gain = ml->config.netcheck_override_threshold_ms;
-            if (first_pick || !ml_netcheck_keep_current(cur_rtt, measured_rtt, cur_reachable, min_gain)) {
-                if (first_pick) {
-                    ESP_LOGI(TAG, "Netcheck override: first pick, home DERP %u (%ums) -> %u (%ums), the fastest region",
-                             cur, cur_rtt, measured, measured_rtt);
-                } else if (!cur_usable) {
-                    ESP_LOGI(TAG, "Netcheck override: home DERP %u may no longer be a home region (marked Avoid, or no relay node) -> %u (%ums)",
-                             cur, measured, measured_rtt);
-                } else if (!cur_reachable) {
-                    ESP_LOGI(TAG, "Netcheck override: home DERP %u did not answer -> %u (%ums)",
-                             cur, measured, measured_rtt);
-                } else {
-                    ESP_LOGI(TAG, "Netcheck override: home DERP %u (%ums) -> %u (%ums), at least %lums and a third faster",
-                             cur, cur_rtt, measured, measured_rtt, (unsigned long)min_gain);
-                }
-                ml->derp_home_region = measured;
-                ml->netcheck_home_picked = true;
-                /* The control plane learns the new home with the next Hostinfo
-                 * (endpoint update), and the relay connection follows: the
-                 * home relay is where peers send to us, so sitting on the old
-                 * one would lose relayed traffic until the next reconnect. */
-                ml->netinfo_dirty = true;
-                if (ml->derp.connected) {
-                    ESP_LOGW(TAG, "Home relay region %u -> %u: reconnecting the relay", cur, measured);
-                    xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
-                }
-            } else {
-                ESP_LOGI(TAG, "Netcheck found %u (%ums) faster than home DERP %u (%ums), but not by %lums and a third — staying",
-                         measured, measured_rtt, cur, cur_rtt, (unsigned long)min_gain);
-            }
-        } else if (measured > 0 && measured == cur) {
-            ml->derp_home_region = measured;
-            ml->netcheck_home_picked = true;
-        }
-    }
-
-    /* Set the *default* region (= user pick from /tailscale form, or
-     * ML_DERP_REGION compile-time fallback if the user hasn't picked
-     * one). The control plane itself never sends an independent
-     * suggestion (it just echoes our PreferredDERP), so we drive this
-     * locally. The GUI uses derp_region_default to render the "default"
-     * marker; the active home region (derp_home_region) is what
-     * netcheck may have overridden. */
-    uint16_t cfg_pref = ml->config.preferred_derp_region;
-    ml->derp_region_default = cfg_pref ? cfg_pref : ML_DERP_REGION;
-
-    if (ml->derp_home_region == 0) {
-        ml->derp_home_region = ml->derp_region_default;
-        ESP_LOGI(TAG, "Home DERP region: %d (boot default)", ml->derp_home_region);
-    }
-
-    return ml->derp_region_count > 0;
-}
-
-static bool parse_derp_map_from_response(microlink_t *ml, cJSON *map_json) {
+/* Shared parser that ingests the DERPMap (all regions and nodes) from a
+ * MapResponse. Does nothing for MapResponses without a DERPMap (e.g.
+ * incremental updates). Called from both the Stream=false one-shot fetch
+ * and the streaming_map_fetch path (extracted from do_fetch_peers). */
+static void parse_derp_map_from_map(microlink_t *ml, cJSON *map_json) {
     cJSON *derp_map = cJSON_GetObjectItem(map_json, "DERPMap");
-    if (!derp_map) return false;
+    if (!derp_map) return;
     cJSON *regions = cJSON_GetObjectItem(derp_map, "Regions");
-    if (!regions) return false;
+    if (!regions) return;
 
     ml->derp_region_count = 0;
     cJSON *region_obj;
     cJSON_ArrayForEach(region_obj, regions) {
         if (ml->derp_region_count >= ML_MAX_DERP_REGIONS) break;
-        derp_map_add_region(ml, region_obj);
-    }
-    return derp_map_finish(ml);
-}
+        ml_derp_region_t *r = &ml->derp_regions[ml->derp_region_count];
+        ml_derp_region_from_json(r, region_obj);   /* esphome-tailcat: shared with Tailcat */
 
-/* ============================================================================
- * #48: small-RAM netmap parsing
- *
- * cJSON turns a netmap into a tree several times the size of its text - a
- * 29 KB map from a 14-node tailnet does not fit the ~75 KB an ESP32-C3 has
- * left. With no PSRAM the text is therefore walked with the allocation-free
- * slicer (ml_json_slices.h) and handed to the SAME consumers in pieces:
- *   - a small root holding only the members they read directly,
- *   - the peer list one peer at a time,
- *   - the DERPMap one region at a time.
- * Members nobody reads (DNSConfig, UserProfiles, ...) are never parsed.
- * PacketFilter(s) are parsed on their own (map_apply_filter). The approach is
- * from gbertsch's reference patch in #48.
- * ========================================================================== */
-
-/* The message currently being applied; NULL outside small-RAM mode. Coord task only. */
-static char *s_map_text;
-static size_t s_map_text_len;
-
-/* cJSON_Parse one slice of the (writable, NUL-terminable) message text. */
-static cJSON *map_parse_slice(ml_json_slice v) {
-    char *end = (char *)v.end;
-    char saved = *end;
-    *end = '\0';
-    cJSON *item = json_parse_bounded(v.begin);
-    *end = saved;
-    return item;
-}
-
-/* Find one top-level member; value.begin stays NULL when it is absent. */
-static bool map_find_member(const char *json, size_t len, const char *name, ml_json_slice *value) {
-    ml_json_object it;
-    ml_json_slice k, v;
-    value->begin = value->end = NULL;
-    if (!ml_json_object_init(&it, (ml_json_slice){json, json + len})) return false;
-    while (ml_json_object_next(&it, &k, &v)) {
-        if (ml_json_key_is(k, name)) { *value = v; return true; }
-    }
-    return true;
-}
-
-/* A root object with only the small members the consumers look up by name. */
-static cJSON *map_parse_small_root(char *json, size_t len) {
-    static const char *const keep[] = { "Node", "PeersRemoved", "PeersChangedPatch" };
-    ml_json_object it;
-    ml_json_slice k, v;
-    if (!ml_json_object_init(&it, (ml_json_slice){json, json + len})) return NULL;
-    cJSON *root = cJSON_CreateObject();
-    if (!root) return NULL;
-    while (ml_json_object_next(&it, &k, &v)) {
-        for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) {
-            if (!ml_json_key_is(k, keep[i])) continue;
-            cJSON *item = map_parse_slice(v);
-            if (!item || !cJSON_AddItemToObject(root, keep[i], item)) {
-                cJSON_Delete(item);
-                cJSON_Delete(root);
-                return NULL;
-            }
-            break;
+        ESP_LOGI(TAG, "  DERP region %d (%s): %d nodes%s",
+                 r->region_id, r->code, r->node_count,
+                 r->avoid ? " [avoid]" : "");
+        for (int ni = 0; ni < r->node_count; ni++) {
+            ESP_LOGI(TAG, "    node: %s (v4=%s v6=%s stun=%d derp=%d%s)",
+                     r->nodes[ni].hostname,
+                     r->nodes[ni].ipv4[0] ? r->nodes[ni].ipv4 : "-",
+                     r->nodes[ni].ipv6[0] ? r->nodes[ni].ipv6 : "-",
+                     r->nodes[ni].stun_port ? r->nodes[ni].stun_port : 3478,
+                     r->nodes[ni].derp_port ? r->nodes[ni].derp_port : 443,
+                     r->nodes[ni].stun_only ? " stun-only" : "");
         }
+
+        ml->derp_region_count++;
     }
-    return root;
+    ESP_LOGI(TAG, "DERPMap: parsed %d regions", ml->derp_region_count);
+    /* esphome-tailcat: the netcheck override measures on the long-poll loop, right after an
+     * H2 PING, so the sweep never holds a stream past the server's idle timeout. */
+    ml->netcheck_pending = true;
 }
 
-/* esphome-tailcat: the tailnet's ACLs from one MapResponse. In small-RAM mode they are parsed
- * from the text on their own, so a large policy that does not fit costs the filter (it then
- * allows nothing new) and not the rest of the netmap. */
-static bool s_filter_new_session;   /* set when a map request or long poll starts; coord task */
-static bool s_filter_lost;          /* a filter could not be read: restart the map session */
-static uint8_t s_filter_lost_streak; /* such restarts in a row; capped, so no reconnect loop */
-
-/* A filter was read and applied: the loss, if any, is over. */
-static void filter_ok(void) {
-    s_filter_lost = false;
-    s_filter_lost_streak = 0;
+/* MapResponse bodies are a 4-byte length (little-endian; big-endian also
+ * accepted) followed by JSON. Never detect the JSON by looking for '{':
+ * the length's low byte is itself '{' (0x7B) whenever length % 256 == 123,
+ * which made a netmap of such a size unreadable. The prefix is trusted when
+ * it is plausible and the JSON starts right after it; otherwise a body that
+ * starts with '{' is taken as JSON without a prefix.
+ * Returns the JSON offset (4 or 0) and sets *json_len (0 = unknown, use
+ * what is there), or -1 if it is neither. */
+static int map_json_offset(const uint8_t *b, size_t have, size_t *json_len) {
+    if (have >= 5 && b[4] == '{') {
+        size_t le = (size_t)b[0] | ((size_t)b[1] << 8) | ((size_t)b[2] << 16) | ((size_t)b[3] << 24);
+        size_t be = ((size_t)b[0] << 24) | ((size_t)b[1] << 16) | ((size_t)b[2] << 8) | (size_t)b[3];
+        if (le > 0 && le < ML_JSON_BUFFER_SIZE) { *json_len = le; return 4; }
+        if (be > 0 && be < ML_JSON_BUFFER_SIZE) { *json_len = be; return 4; }
+    }
+    if (have >= 1 && b[0] == '{') { *json_len = 0; return 0; }
+    return -1;
 }
 
-/* A filter was sent but could not be used: allow nothing new until it is sent again. */
-static void filter_lost(void) {
-    s_filter_new_session = false;
-    s_filter_lost = true;
-    ml_filter_deny_all();
-}
-
-static void map_apply_filter(cJSON *root) {
-    bool new_session = s_filter_new_session;
-    if (!s_map_text) {
-        /* null, like absent, means unchanged */
-        const cJSON *pf = cJSON_GetObjectItem(root, "PacketFilter");
-        const cJSON *pfs = cJSON_GetObjectItem(root, "PacketFilters");
-        if ((pf && !cJSON_IsNull(pf) && !cJSON_IsArray(pf)) ||
-            (pfs && !cJSON_IsNull(pfs) && !cJSON_IsObject(pfs))) {
-            filter_lost();   /* a wrong type: not a filter this device can follow */
-            return;
-        }
-        if (!cJSON_IsArray(pf)) pf = NULL;
-        if (!cJSON_IsObject(pfs)) pfs = NULL;
-        if (!pf && !pfs) return;
-        s_filter_new_session = false;
-        ml_filter_apply(pf, pfs, new_session);
-        filter_ok();
-        return;
-    }
-    ml_json_slice v_pf, v_pfs;
-    map_find_member(s_map_text, s_map_text_len, "PacketFilter", &v_pf);
-    map_find_member(s_map_text, s_map_text_len, "PacketFilters", &v_pfs);
-    if (!v_pf.begin && !v_pfs.begin) return;
-    cJSON *pf = v_pf.begin ? map_parse_slice(v_pf) : NULL;
-    cJSON *pfs = v_pfs.begin ? map_parse_slice(v_pfs) : NULL;
-    if ((v_pf.begin && !pf) || (v_pfs.begin && !pfs) ||
-        (pf && !cJSON_IsNull(pf) && !cJSON_IsArray(pf)) ||
-        (pfs && !cJSON_IsNull(pfs) && !cJSON_IsObject(pfs))) {
-        filter_lost();
-    } else if (cJSON_IsArray(pf) || cJSON_IsObject(pfs)) {   /* null means unchanged */
-        s_filter_new_session = false;
-        ml_filter_apply(cJSON_IsArray(pf) ? pf : NULL, cJSON_IsObject(pfs) ? pfs : NULL,
-                        new_session);
-        filter_ok();
-    }
-    cJSON_Delete(pf);
-    cJSON_Delete(pfs);
-}
-
-/* The peer list of the current message, one peer at a time. Each peer goes
- * through parse_peers_from_map_response() as a one-element "PeersChanged"
- * list (identical add path, no omission semantics); the #32 sweep of an
- * authoritative list is then done here from the collected node keys. */
-static void map_sliced_peers(microlink_t *ml) {
-    if (!s_map_text) return;
-    ml_json_slice list;
-    bool authoritative = true;
-    if (!map_find_member(s_map_text, s_map_text_len, "Peers", &list)) return;
-    if (!list.begin) {
-        map_find_member(s_map_text, s_map_text_len, "PeersChanged", &list);
-        authoritative = false;
-    }
-    if (!list.begin) {
-        map_find_member(s_map_text, s_map_text_len, "peers", &list);
-        authoritative = true;
-    }
-    ml_json_array it;
-    if (!list.begin || !ml_json_array_init(&it, list)) return;
-
-    uint8_t *keys = NULL;       /* 32 bytes per listed peer, for the sweep */
-    int key_count = 0;
-    bool keys_complete = true;  /* never sweep from an incomplete list */
-    int count = 0;
-    ml_json_slice el;
-    s_peers_sliced = true;
-    while (ml_json_array_next(&it, &el)) {
-        cJSON *peer = map_parse_slice(el);
-        if (!peer) {
-            ESP_LOGW(TAG, "peer %d of the netmap failed to parse (out of memory?) - skipped", count);
-            keys_complete = false;
-            count++;
-            continue;
-        }
-        if (authoritative) {
-            cJSON *k = cJSON_GetObjectItem(peer, "Key");
-            uint8_t *grown = (k && k->valuestring) ? realloc(keys, (size_t)(key_count + 1) * 32) : NULL;
-            if (grown) {
-                const char *hex = k->valuestring;
-                if (strncmp(hex, "nodekey:", 8) == 0) hex += 8;
-                keys = grown;
-                if (hex_to_bytes(hex, keys + (size_t)key_count * 32, 32) == 32) {
-                    key_count++;
-                } else {
-                    keys_complete = false;
-                }
-            } else if (k && k->valuestring) {
-                keys_complete = false;
-            }
-        }
-        cJSON *chunk = cJSON_CreateObject();
-        cJSON *arr = chunk ? cJSON_AddArrayToObject(chunk, "PeersChanged") : NULL;
-        if (arr && cJSON_AddItemToArray(arr, peer)) {
-            parse_peers_from_map_response(ml, chunk);
-        } else {
-            cJSON_Delete(peer);
-            keys_complete = false;
-        }
-        cJSON_Delete(chunk);
-        count++;
-    }
-    s_peers_sliced = false;
-    ESP_LOGI(TAG, "MapResponse: %d peers (%s, parsed one at a time)", count,
-             authoritative ? "full list" : "PeersChanged");
-
-    if (authoritative && keys_complete) {
-        int swept = 0;
-        for (int i = 0; i < ML_MAX_PEERS; i++) {
-            if (!ml->peers[i].active) continue;
-            if (ml->peers[i].kind != ML_PEER_KIND_TAILNET) continue;   /* esphome-tailcat */
-            bool present = false;
-            for (int j = 0; j < key_count && !present; j++) {
-                present = memcmp(keys + (size_t)j * 32, ml->peers[i].public_key, 32) == 0;
-            }
-            if (present) continue;
-            ml_peer_update_t *rm = ml_psram_calloc(1, sizeof(ml_peer_update_t));
-            if (!rm) continue;
-            rm->action = ML_PEER_REMOVE;
-            memcpy(rm->public_key, ml->peers[i].public_key, 32);
-            ESP_LOGI(TAG, "Peer sweep: %s not in authoritative netmap — removing",
-                     ml->peers[i].hostname);
-            if (xQueueSend(ml->peer_update_queue, &rm, pdMS_TO_TICKS(100)) != pdTRUE) {
-                free(rm);
-            } else {
-                swept++;
-            }
-        }
-        if (swept > 0) ESP_LOGI(TAG, "Peer sweep: %d stale peer(s) removed", swept);
-    } else if (authoritative) {
-        ESP_LOGW(TAG, "Peer sweep skipped: the peer list could not be read completely");
-    }
-    free(keys);
-}
-
-/* The DERPMap of the current message, one region at a time. Returns true if
- * the message carried one (same meaning as parse_derp_map_from_response). */
-static bool map_sliced_derp(microlink_t *ml) {
-    if (!s_map_text) return false;
-    ml_json_slice derp, regions;
-    if (!map_find_member(s_map_text, s_map_text_len, "DERPMap", &derp) || !derp.begin) return false;
-    if (*derp.begin != '{') return false;
-    if (!map_find_member(derp.begin, (size_t)(derp.end - derp.begin), "Regions", &regions) ||
-        !regions.begin || *regions.begin != '{') return false;
-
-    ml_json_object it;
-    ml_json_slice k, v;
-    if (!ml_json_object_init(&it, regions)) return false;
-    const int previous_count = ml->derp_region_count;
-    int failed = 0;
-    ml->derp_region_count = 0;
-    while (ml_json_object_next(&it, &k, &v)) {
-        if (ml->derp_region_count >= ML_MAX_DERP_REGIONS) break;
-        cJSON *region = map_parse_slice(v);
-        if (!region) {
-            failed++;
-            continue;
-        }
-        derp_map_add_region(ml, region);
-        cJSON_Delete(region);
-    }
-    if (failed > 0) {
-        ESP_LOGW(TAG, "%d DERP region(s) failed to parse (out of memory?)", failed);
-        if (ml->derp_region_count == 0) {
-            /* Nothing was written, so the table is intact: keep the old one
-             * rather than committing an empty map. */
-            ml->derp_region_count = previous_count;
-            return false;
-        }
-    }
-    return derp_map_finish(ml);
-}
-
-/* Fetch + parse one full MapResponse (Node, peers, DERPMap).
- *
- * send_request=true: send a non-streaming (Stream=false) MapRequest on H2
- * stream 3 first — the classic initial fetch (Tailscale SaaS answers it
- * with a full netmap).
- * send_request=false: send nothing; read the MapResponse already in flight
- * on the just-opened long-poll stream — Headscale >= 0.26 answers the
- * non-streaming fetch with an empty body and only delivers the netmap on
- * the stream (see the empty-response branch below).
- *
- * Returns 0 = netmap parsed, 1 = empty response (send_request mode only),
- * -1 = error. */
-static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_request) {
+static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
     int64_t t_map_start = esp_timer_get_time();
-    s_filter_new_session = true;   /* esphome-tailcat: a new map session */
 
-    if (send_request) {
     /* Build MapRequest JSON */
     cJSON *root = cJSON_CreateObject();
     if (!root) return -1;
@@ -2896,12 +2224,7 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
     cJSON_AddBoolToObject(root, "KeepAlive", true);
     cJSON_AddStringToObject(root, "Compress", "");  /* Disable compression */
 
-    /* Hostinfo (NetInfo inside it) */
-    {
-        cJSON *hostinfo = build_hostinfo(ml);
-        if (!hostinfo) { cJSON_Delete(root); return -1; }
-        cJSON_AddItemToObject(root, "Hostinfo", hostinfo);
-    }
+    add_hostinfo(ml, root);
 
     /* Include endpoints if STUN has already completed (Stream=false →
      * control plane processes these, unlike Stream=true with Version >= 68) */
@@ -2922,7 +2245,7 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
 
     int hdr_len = ml_h2_build_headers_frame(h2_buf + h2_pos, json_len + 512,
                                               "POST", "/machine/map",
-                                              CTRL_HOST_HDR(ml), "application/json",
+                                              CTRL_AUTHORITY(ml), "application/json",
                                               3, false);
     if (hdr_len < 0) { free(json_str); free(h2_buf); return -1; }
     h2_pos += hdr_len;
@@ -2939,40 +2262,31 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
         return -1;
     }
     free(h2_buf);
-    }  /* if (send_request) */
 
     int64_t t_map_sent = esp_timer_get_time();
-    if (send_request) {
-        ESP_LOGI(TAG, "[TIMING] MapRequest send: %lld ms", (t_map_sent - t_map_start) / 1000);
-    }
+    ESP_LOGI(TAG, "[TIMING] MapRequest send: %ld ms", (long)((t_map_sent - t_map_start) / 1000));
 
     /* Read MapResponse - accumulate ALL decrypted Noise frames first, then parse H2.
      * This is critical because a single H2 frame can span multiple Noise frames
      * (v1 does the same with h2_buffer).
      * Smart timeout: extend to 60s for large tailnets (300+ peers = 240KB+). */
-    /* One buffer for the whole exchange: Noise frames are decrypted straight
-     * into it, and the HTTP/2 DATA payloads are later compacted in place to
-     * become the JSON (#48 - this used to be an H2 buffer, a second JSON
-     * buffer of the same size and a 64 KB per-frame scratch buffer, all alive
-     * at once). With PSRAM it is the fixed Kconfig-sized allocation (default
-     * 512 KB for 300+ peer tailnets); without, it grows with what arrives. */
-    const bool small_ram = ml_small_ram();
-    uint8_t *h2_recv = NULL;
-    size_t h2_cap = 0;
-    if (!small_ram) {
-        h2_recv = ml_psram_malloc(ML_H2_BUFFER_SIZE);
-        if (!h2_recv) {
-            log_alloc_failure("MapResponse HTTP/2 receive buffer", ML_H2_BUFFER_SIZE);
-            return -1;
-        }
-        h2_cap = ML_H2_BUFFER_SIZE;
+    uint8_t *h2_recv = ml_psram_malloc(ML_H2_BUFFER_SIZE);  /* 512KB for 300+ peer tailnets */
+    if (!h2_recv) {
+        ESP_LOGE(TAG, "Map fetch: cannot allocate %u KB", (unsigned)(ML_H2_BUFFER_SIZE / 1024));
+        ml->ctrl_alloc_failed = true;   /* esphome-tailcat */
+        return -1;
     }
     size_t h2_total = 0;
+
+    /* JSON (H2 DATA payloads) is compacted in place into h2_recv after the
+     * response is complete, so a second buffer isn't needed. This keeps peak
+     * usage to one ML_H2_BUFFER_SIZE allocation, which matters on boards
+     * without PSRAM (e.g. ESP32-C3). */
+    uint8_t *resp_buf = h2_recv;
     size_t json_total = 0;
 
     /* Set extended recv timeout for large MapResponse (60 seconds) */
-    struct timeval rcv_tv = { .tv_sec = 60, .tv_usec = 0 };
-    ml_setsockopt(ml_conn_sockfd(ml), SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+    coord_set_rcv_timeout(ml, 60000);
 
     uint64_t recv_start_ms = ml_get_time_ms();
     uint64_t last_progress_ms = recv_start_ms;
@@ -2983,16 +2297,14 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
      * response is complete — without this, we wait for the full recv timeout
      * (60s) before proceeding, which dominates connection time on cellular. */
     bool got_end_stream = false;
-    bool recv_desync = false;
     for (int read_count = 0; read_count < 200; read_count++) {
-        /* Decrypt the next Noise frame directly behind what is already there. */
-        int frame_len = noise_recv_into(ml, noise, &h2_recv, h2_total, &h2_cap,
-                                        ML_H2_BUFFER_SIZE - 1, small_ram);
-        if (frame_len == ML_NOISE_RECV_DESYNC) {
-            recv_desync = true;
-            break;
-        }
+        /* Decrypt straight into h2_recv (no per-frame 64KB scratch buffer) */
+        size_t space = ML_H2_BUFFER_SIZE - h2_total;
+        int frame_len = noise_recv(ml, noise, h2_recv + h2_total, space);
         if (frame_len <= 0) {
+            if (frame_len < 0 && space < 65536) {
+                ESP_LOGW(TAG, "H2 buffer full at %dKB, truncating", (int)(h2_total / 1024));
+            }
             break;
         }
         h2_total += frame_len;
@@ -3003,9 +2315,6 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
          * DATA frame type=0x00, END_STREAM flag=0x01.
          * We scan from the start each time since frames may span Noise boundaries. */
         size_t scan_pos = 0;
-        size_t scan_data_total = 0;
-        const uint8_t *first_data_payload = NULL;
-        size_t first_data_len = 0;
         while (scan_pos + 9 <= h2_total) {
             uint32_t f_len = (h2_recv[scan_pos] << 16) | (h2_recv[scan_pos + 1] << 8) | h2_recv[scan_pos + 2];
             uint8_t f_type = h2_recv[scan_pos + 3];
@@ -3013,49 +2322,14 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
 
             if (scan_pos + 9 + f_len > h2_total) break;  /* Incomplete frame */
 
-            if (f_type == 0x00 && (f_flags & 0x01)) {
-                /* DATA frame with END_STREAM — response is complete */
+            if ((f_type == 0x00 || f_type == 0x01) && (f_flags & 0x01)) {
+                /* DATA or HEADERS frame with END_STREAM: response complete.
+                 * (Headscale answers a Stream=false request with headers
+                 * only - an empty 200 - which used to wait out the 60 s
+                 * timeout and then loop forever.) */
                 got_end_stream = true;
-            }
-            if (f_type == 0x01 && (f_flags & 0x01)) {
-                /* HEADERS with END_STREAM — bodyless response (e.g. the empty
-                 * answer Headscale >= 0.26 gives a non-streaming MapRequest).
-                 * Don't sit out the 60s recv timeout waiting for DATA that
-                 * will never come. */
-                got_end_stream = true;
-            }
-            if (f_type == 0x00 && f_len > 0) {
-                if (!first_data_payload) {
-                    first_data_payload = h2_recv + scan_pos + 9;
-                    first_data_len = f_len;
-                }
-                scan_data_total += f_len;
             }
             scan_pos += 9 + f_len;
-        }
-
-        /* Streaming responses (send_request=false) never carry END_STREAM —
-         * the message boundary is the 4-byte length prefix in front of the
-         * JSON body. Stop reading once the prefixed message is complete.
-         *
-         * The prefix is little-endian; this used to try both endiannesses and
-         * take whichever looked larger, which could overestimate how long to
-         * wait. See control/controlclient/direct.go:1303-1311, which this
-         * series now follows everywhere else - reading it two ways here while
-         * asserting one reading elsewhere was inconsistent. */
-        if (!send_request && !got_end_stream &&
-            first_data_payload && first_data_len >= 4) {
-            uint32_t le = (uint32_t)first_data_payload[0] |
-                          ((uint32_t)first_data_payload[1] << 8) |
-                          ((uint32_t)first_data_payload[2] << 16) |
-                          ((uint32_t)first_data_payload[3] << 24);
-            uint32_t need = 0;
-            if (le >= 2 && le < ML_JSON_BUFFER_SIZE) need = le;
-            if (need > 0 && scan_data_total >= (size_t)need + 4) {
-                ESP_LOGI(TAG, "Streamed MapResponse complete (%lu+4 bytes) after %d Noise frames",
-                         (unsigned long)need, read_count + 1);
-                got_end_stream = true;
-            }
         }
 
         if (got_end_stream) {
@@ -3078,9 +2352,10 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
          * the server sending. Must update BOTH connection-level (stream 0) AND
          * stream-level (stream 3) windows, otherwise the server stalls when
          * either window exhausts. Scaled to ML_H2_BUFFER_SIZE (our declared
-         * INITIAL_WINDOW_SIZE) rather than a fixed 32 KB: with a buffer below
-         * 64 KB the server exhausts our window before a fixed threshold ever
-         * fires and the response stalls (upstream PR #35). */
+         * INITIAL_WINDOW_SIZE) instead of a fixed 32KB — a hardcoded 32KB
+         * threshold silently truncates responses on configs with a smaller
+         * buffer (e.g. 16-32KB on boards without PSRAM): the server exhausts
+         * our declared window before this ever fires. */
         if (window_consumed >= ML_H2_BUFFER_SIZE / 2) {
             uint8_t wu_buf[26];  /* 2 WINDOW_UPDATE frames: 13 bytes each */
             int wu_len = ml_h2_build_window_update(wu_buf, 13, 0, (uint32_t)window_consumed);
@@ -3093,24 +2368,13 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
     }
 
     /* Restore normal recv timeout (5 seconds for long-poll) */
-    rcv_tv.tv_sec = 5;
-    ml_setsockopt(ml_conn_sockfd(ml), SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
-
-    if (recv_desync) {
-        /* A frame could not be taken after its header was read: nothing on this
-         * connection can be trusted any more. Not "empty", not "partial". */
-        ESP_LOGE(TAG, "MapResponse receive aborted mid-frame - dropping the connection");
-        free(h2_recv);
-        return ML_NOISE_RECV_DESYNC;
-    }
+    coord_set_rcv_timeout(ml, 5000);
 
     ESP_LOGI(TAG, "Accumulated %dKB of H2 data from Noise frames (%lums)",
              (int)(h2_total / 1024),
              (unsigned long)(ml_get_time_ms() - recv_start_ms));
 
-    /* Walk the complete H2 frames and move every DATA payload to the front of
-     * the same buffer. The write position never passes the read position
-     * (each frame gives up its 9-byte header), so memmove is safe. */
+    /* Now parse complete H2 frames from accumulated buffer */
     int fpos = 0;
     while (fpos + 9 <= (int)h2_total) {
         uint32_t f_len = (h2_recv[fpos] << 16) | (h2_recv[fpos + 1] << 8) | h2_recv[fpos + 2];
@@ -3131,28 +2395,12 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
         }
 
         if (f_type == 0x00 && f_len > 0) {  /* DATA frame */
-            if (json_total + f_len < ML_JSON_BUFFER_SIZE) {
-                memmove(h2_recv + json_total, h2_recv + fpos, f_len);
-                json_total += f_len;
-            } else {
-                /* Skipping this frame and carrying on would stitch the next
-                 * frame that happens to fit onto the gap: plausible-looking
-                 * but corrupted JSON instead of a clean, visible cutoff
-                 * (upstream PR #35). */
-                ESP_LOGW(TAG, "  JSON buffer full at %d KB, truncating the MapResponse",
-                         (int)(json_total / 1024));
-                break;
-            }
+            /* In-place compaction: json_total <= fpos, so memmove is safe */
+            memmove(resp_buf + json_total, h2_recv + fpos, f_len);
+            json_total += f_len;
         }
 
         fpos += f_len;
-    }
-    uint8_t *resp_buf = h2_recv;   /* same allocation, now holding the JSON */
-    if (small_ram && resp_buf && json_total > 0) {
-        /* Hand the HTTP/2 framing overhead back before cJSON builds its tree.
-         * +1: the parser NUL-terminates at resp_buf[json_total]. */
-        uint8_t *smaller = ml_realloc_prefer_psram(resp_buf, json_total + 1);
-        if (smaller) resp_buf = smaller;
     }
 
     /* Send connection-level WINDOW_UPDATE to replenish HTTP/2 flow control.
@@ -3166,19 +2414,19 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
     }
 
     if (json_total == 0) {
-        /* Headscale >= 0.26 processes a non-streaming (Stream=false)
-         * MapRequest as a bare endpoint update and returns NO body — the
-         * full netmap is only ever delivered on the streaming long-poll.
-         * (Tailscale SaaS still answers with a full map here.)  Not an
-         * error: report "empty" so the caller can skip straight to the
-         * long-poll and take the initial netmap from there. */
-        ESP_LOGW(TAG, "Empty MapResponse — control plane defers the netmap "
-                      "to the streaming long-poll (Headscale >= 0.26)");
+        ESP_LOGW(TAG, "Empty MapResponse");
         free(resp_buf);
-        return send_request ? 1 : -1;
+        return -2;   /* server ignores Stream=false: caller switches to streaming */
     }
 
     ESP_LOGI(TAG, "MapResponse JSON: %d bytes", (int)json_total);
+
+    /* Give the unused tail of the receive buffer back to the heap before
+     * cJSON builds its DOM (+1 for the null terminator below). */
+    {
+        uint8_t *shrunk = realloc(resp_buf, json_total + 1);
+        if (shrunk) resp_buf = shrunk;
+    }
 
     /* Hex dump first 32 bytes for debugging prefix issues */
     {
@@ -3191,93 +2439,41 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
         ESP_LOGI(TAG, "MapResponse first %d bytes (hex): %s", dump, hexbuf);
     }
 
-    /* Framed read, per tailscale/control/controlclient/direct.go:1294-1311. The reference
-     * uses ONE reader for both cases and says so explicitly:
-     *
-     *     // If allowStream, then the server will use an HTTP long poll to
-     *     // return incremental results. There is always one response right
-     *     // away, followed by a delay, and eventually others.
-     *     // If !allowStream, it'll still send the first result in exactly
-     *     // the same format before just closing the connection.
-     *     // We can use this same read loop either way.
-     *     var siz [4]byte; io.ReadFull(res.Body, siz[:])
-     *     size := binary.LittleEndian.Uint32(siz[:])
-     *     msg = append(msg[:0], make([]byte, size)...); io.ReadFull(res.Body, msg)
-     *
-     * So EVERY message on this path is 4-byte little-endian length + that many bytes,
-     * streamed or not. This previously sniffed for '{' in the first 8 bytes, probed BOTH
-     * endiannesses, clamped to the first message and then DISCARDED the remainder - which
-     * left the long-poll reader starting mid-message on its very first read.
-     *
-     * Now: read the length, parse exactly that message, and hand any trailing bytes to the
-     * long-poll accumulator so the two paths form one continuous framed stream. */
+    /* Length prefix (4 bytes, little-endian) before the JSON: see map_json_offset */
     char *parse_start = (char *)resp_buf;
     size_t parse_len = json_total;
-
-    if (json_total >= 4) {
-        uint32_t size = (uint32_t)resp_buf[0] | ((uint32_t)resp_buf[1] << 8) |
-                        ((uint32_t)resp_buf[2] << 16) | ((uint32_t)resp_buf[3] << 24);
-        if (size >= 2 && (size_t)size <= json_total - 4) {
-            parse_start = (char *)resp_buf + 4;
-            parse_len = size;
-            size_t rest_off = 4 + (size_t)size;
-            if (rest_off < json_total) {
-                /* Tail belongs to the NEXT message - carry it, do not drop it. */
-                ESP_LOGI(TAG, "MapResponse: %lu-byte message, %u trailing byte(s) carried to long-poll",
-                         (unsigned long)size, (unsigned)(json_total - rest_off));
-                if (!lp_acc_append(ml, resp_buf + rest_off, json_total - rest_off)) {
-                    free(resp_buf);
-                    return ML_NOISE_RECV_DESYNC;   /* the stream lost bytes */
-                }
-            }
-        } else {
-            /* No usable prefix. Fall back to the old '{' sniff so a control plane that
-             * frames differently still works, but say so - it should not happen. */
-            int json_offset = -1;
-            for (int k = 0; k < 8 && k < (int)json_total; k++) {
-                if (resp_buf[k] == '{') { json_offset = k; break; }
-            }
-            ESP_LOGW(TAG, "MapResponse: no valid length prefix (size=%lu, have %u) - "
-                          "falling back to '{' sniff at offset %d",
-                     (unsigned long)size, (unsigned)json_total, json_offset);
-            if (json_offset > 0) {
-                parse_start += json_offset;
-                parse_len   -= json_offset;
-            }
-        }
+    size_t prefixed_len = 0;
+    int json_offset = map_json_offset(resp_buf, json_total, &prefixed_len);
+    if (json_offset > 0) {
+        ESP_LOGI(TAG, "JSON starts at offset %d (skipping %d-byte prefix)", json_offset, json_offset);
+        parse_start += json_offset;
+        parse_len -= json_offset;
+        if (prefixed_len > 0 && prefixed_len < parse_len) parse_len = prefixed_len;  /* this message only */
+    } else if (json_offset < 0) {
+        ESP_LOGW(TAG, "MapResponse is neither length-prefixed nor plain JSON");
     }
 
     /* Null-terminate */
     char saved = parse_start[parse_len];
     parse_start[parse_len] = '\0';
 
-    s_map_text = NULL;
-    cJSON *map_json;
-    if (small_ram) {
-        /* #48: only the small members now; peers and DERPMap follow in pieces. */
-        map_json = map_parse_small_root(parse_start, parse_len);
-        if (map_json) { s_map_text = parse_start; s_map_text_len = parse_len; }
-    } else {
-        map_json = json_parse_bounded(parse_start);
-    }
+    cJSON *map_json = json_parse_bounded(parse_start);
     parse_start[parse_len] = saved;
 
+    /* Raw JSON is no longer needed once the DOM exists — free it early */
+    free(resp_buf);
+    resp_buf = NULL;
+
     if (!map_json) {
-        if (small_ram) {
-            /* The slicer (not cJSON) rejected it or memory ran out: there is
-             * no meaningful cJSON error pointer to print. */
-            ESP_LOGE(TAG, "MapResponse JSON could not be parsed (%u bytes; malformed or out of memory)",
-                     (unsigned)parse_len);
-        } else {
-            const char *err = cJSON_GetErrorPtr();
-            ESP_LOGE(TAG, "MapResponse JSON parse failed near: %.50s", err ? err : "unknown");
-        }
+        const char *err = cJSON_GetErrorPtr();
+        ESP_LOGE(TAG, "MapResponse JSON parse failed near: %.50s", err ? err : "unknown");
         free(resp_buf);
         return -1;
     }
 
     /* Debug: log all top-level fields in MapResponse (from v1 lines 3053-3072) */
     {
+        log_map_health(map_json);
         ESP_LOGI(TAG, "MapResponse top-level fields:");
         cJSON *field = NULL;
         cJSON_ArrayForEach(field, map_json) {
@@ -3289,7 +2485,7 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
                 else if (cJSON_IsString(field))
                     ESP_LOGI(TAG, "  - %s (string): %.40s", field->string, field->valuestring);
                 else if (cJSON_IsNumber(field))
-                    ESP_LOGI(TAG, "  - %s (number): %g", field->string, field->valuedouble);
+                    ESP_LOGI(TAG, "  - %s (number): %d", field->string, field->valueint);
                 else if (cJSON_IsBool(field))
                     ESP_LOGI(TAG, "  - %s (bool): %s", field->string, cJSON_IsTrue(field) ? "true" : "false");
                 else
@@ -3299,85 +2495,23 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
     }
 
     /* Extract self-node info */
-    {
-        cJSON *node = cJSON_GetObjectItem(map_json, "Node");
-        if (node) {
-            /* Extract VPN IP if not already set */
-            if (ml->vpn_ip == 0) {
-                cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
-                if (addresses && cJSON_GetArraySize(addresses) > 0) {
-                    const char *addr = cJSON_GetArrayItem(addresses, 0)->valuestring;
-                    if (addr) {
-                        unsigned a, b, c, d;
-                        if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
-                            ml->vpn_ip = (a << 24) | (b << 16) | (c << 8) | d;
-                            char ip_str[16];
-                            microlink_ip_to_str(ml->vpn_ip, ip_str);
-                            ESP_LOGI(TAG, "Our VPN IP: %s", ip_str);
-                        }
-                    }
-                }
-            }
-            /* Parse self-node DERP region — try modern HomeDERP (int) first,
-             * then fall back to legacy DERP string (format: "127.3.3.40:REGION") */
-            /* Node.HomeDERP is the control plane's echo of the PreferredDERP we
-             * sent (tailscale Go semantics), so it only seeds a region we do not
-             * have yet; a measured pick (parse_derp_map_from_response) stays. */
-            cJSON *home_derp = cJSON_GetObjectItem(node, "HomeDERP");
-            if (home_derp && cJSON_IsNumber(home_derp) && home_derp->valueint > 0) {
-                if (ml->derp_home_region == 0) ml->derp_home_region = (uint16_t)home_derp->valueint;
-                ESP_LOGI(TAG, "Home DERP region: %d (server echo %d)", ml->derp_home_region, home_derp->valueint);
-            } else {
-                cJSON *self_derp = cJSON_GetObjectItem(node, "DERP");
-                if (self_derp && self_derp->valuestring) {
-                    ESP_LOGI(TAG, "Self-Node DERP: %s", self_derp->valuestring);
-                    const char *colon = strrchr(self_derp->valuestring, ':');
-                    if (colon) {
-                        int region = atoi(colon + 1);
-                        if (region > 0) {
-                            if (ml->derp_home_region == 0) ml->derp_home_region = (uint16_t)region;
-                            ESP_LOGI(TAG, "Home DERP region: %d (server legacy echo %d)", ml->derp_home_region, region);
-                        }
-                    }
-                }
-            }
-            /* Fallback: if server didn't assign a DERP region, use our configured default */
-            if (ml->derp_home_region == 0) {
-                ml->derp_home_region = ML_DERP_REGION;
-                ESP_LOGI(TAG, "Home DERP region: %d (default)", ML_DERP_REGION);
-            }
-            cJSON *self_key = cJSON_GetObjectItem(node, "Key");
-            if (self_key && self_key->valuestring) {
-                ESP_LOGI(TAG, "Self-Node Key (server): %.40s...", self_key->valuestring);
-                char our_hex[65];
-                bytes_to_hex(ml->wg_public_key, 32, our_hex);
-                ESP_LOGI(TAG, "Our WG pubkey (local):  nodekey:%.32s...", our_hex);
-            }
-
-            self_node_expiry(ml, map_json, node);
-        }
-    }
-
-    map_apply_filter(map_json);   /* esphome-tailcat: the tailnet's ACLs */
+    parse_self_node_from_map(ml, map_json);
 
     /* Parse peers */
-    map_sliced_peers(ml);            /* small-RAM mode only (#48); no-op otherwise */
     parse_peers_from_map_response(ml, map_json);
+    ml_filter_update_from_map_owned(ml, map_json);   /* esphome-tailcat */
+    ml_wg_mgr_wake(ml);
 
-    /* Parse the DERPMap (regions + nodes) and refresh the netcheck /
-     * home-region policy — logic shared with the streaming long-poll path
-     * (Headscale >= 0.26 delivers the initial netmap there instead). */
-    parse_derp_map_from_response(ml, map_json);
-    map_sliced_derp(ml);             /* small-RAM mode only (#48) */
-    s_map_text = NULL;
+    /* Extract DERPMap if present — parse all regions and nodes */
+    parse_derp_map_from_map(ml, map_json);
 
     cJSON_Delete(map_json);
     free(resp_buf);
 
     int64_t t_map_done = esp_timer_get_time();
-    ESP_LOGI(TAG, "[TIMING] MapResponse recv+parse: %lld ms (total map: %lld ms, %dKB)",
-             (t_map_done - t_map_sent) / 1000,
-             (t_map_done - t_map_start) / 1000,
+    ESP_LOGI(TAG, "[TIMING] MapResponse recv+parse: %ld ms (total map: %ld ms, %dKB)",
+             (long)((t_map_done - t_map_sent) / 1000),
+             (long)((t_map_done - t_map_start) / 1000),
              (int)(h2_total / 1024));
 
     return 0;
@@ -3387,9 +2521,13 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
  * State: LONG_POLL - Start streaming MapRequest + process incremental updates
  * ========================================================================== */
 
-/* Send MapRequest with Stream=true to start long-poll on H2 stream 5 */
-static int do_start_long_poll(microlink_t *ml, ml_noise_state_t *noise) {
-    s_filter_new_session = true;   /* esphome-tailcat: a new map session */
+/* Send MapRequest with Stream=true to start long-poll on H2 stream 5.
+ * omit_peers=false is for streaming_map_fetch: when the initial peer fetch
+ * is not done via Stream=false, the first stream message must carry the
+ * full netmap (Peers + DERPMap), so OmitPeers is dropped. */
+static void lp_reset(microlink_t *ml);
+static int do_start_long_poll(microlink_t *ml, ml_noise_state_t *noise, bool omit_peers) {
+    lp_reset(ml);   /* fresh stream: drop any partial frames/messages */
     cJSON *root = cJSON_CreateObject();
     if (!root) return -1;
 
@@ -3406,18 +2544,18 @@ static int do_start_long_poll(microlink_t *ml, ml_noise_state_t *noise) {
 
     /* Hostinfo - REQUIRED by control plane even for Stream=true.
      * V1 includes this; without it, server may not keep us "online". */
-    {
-        cJSON *hostinfo = build_hostinfo(ml);
-        if (!hostinfo) { cJSON_Delete(root); return -1; }
-        cJSON_AddItemToObject(root, "Hostinfo", hostinfo);
-    }
+    add_hostinfo(ml, root);
 
     /* Stream=true for long-poll, KeepAlive=true so server sends keepalives
      * (which marks us as "online" on the control plane) */
     cJSON_AddBoolToObject(root, "Stream", true);
     cJSON_AddBoolToObject(root, "KeepAlive", true);
     cJSON_AddStringToObject(root, "Compress", "");    /* Disable compression */
-    cJSON_AddBoolToObject(root, "OmitPeers", true);   /* Already have peers */
+    /* omit_peers=true: peers were already fetched via Stream=false
+     * (existing path).
+     * omit_peers=false: streaming_map_fetch — receive all peers + DERPMap
+     * in the first stream message. */
+    cJSON_AddBoolToObject(root, "OmitPeers", omit_peers);
 
     /* NOTE: With Version >= 68, the control plane IGNORES Endpoints and
      * Hostinfo in Stream=true MapRequests. Endpoints are sent via separate
@@ -3437,7 +2575,7 @@ static int do_start_long_poll(microlink_t *ml, ml_noise_state_t *noise) {
     int h2_pos = 0;
     int hdr_len = ml_h2_build_headers_frame(h2_buf, json_len + 512,
                                               "POST", "/machine/map",
-                                              CTRL_HOST_HDR(ml), "application/json",
+                                              CTRL_AUTHORITY(ml), "application/json",
                                               5, false);
     if (hdr_len < 0) { free(json_str); free(h2_buf); return -1; }
     h2_pos += hdr_len;
@@ -3456,6 +2594,443 @@ static int do_start_long_poll(microlink_t *ml, ml_noise_state_t *noise) {
     free(h2_buf);
 
     ESP_LOGI(TAG, "Streaming MapRequest sent on stream 5");
+    return 0;
+}
+
+/* ----------------------------------------------------------------------------
+ * Long-poll stream reassembly
+ *
+ * The long-poll MapResponse stream is: Noise transport frames -> HTTP/2
+ * frames -> stream-5 DATA payload -> length-prefixed messages (4-byte
+ * little-endian length + JSON). None of these boundaries line up: an H2
+ * frame can span Noise frames and a MapResponse can span many DATA frames.
+ * The previous reader handled one Noise frame at a time and kept only the
+ * last DATA frame, so anything larger than a single frame was silently
+ * dropped (or worse, misparsed) while the device still reported CONNECTED.
+ * Owned by the coord task only.
+ * -------------------------------------------------------------------------- */
+/* HTTP/2's default SETTINGS_MAX_FRAME_SIZE. The H2 preface never raises
+ * it, so a server must not send a larger frame (RFC 7540 4.2); a larger
+ * length means the stream is misaligned, not a big frame to buffer. */
+#define LP_H2_MAX_FRAME  16384u
+
+/* The reassembly state lives in ml->coord_st.lp (one per instance). */
+static void lp_reset(microlink_t *ml) {
+    free(ml->coord_st.lp.h2);
+    free(ml->coord_st.lp.msg);
+    memset(&ml->coord_st.lp, 0, sizeof(ml->coord_st.lp));
+}
+
+/* Grow *buf to hold at least need bytes: doubling from 8 KB, but never past
+ * limit (limit >= need) so the last step doesn't overshoot to twice that. */
+static bool lp_reserve(uint8_t **buf, size_t *cap, size_t need, size_t limit) {
+    if (need <= *cap && *buf) return true;
+    size_t ncap = *cap ? *cap : 8192;
+    while (ncap < need) ncap *= 2;
+    if (ncap > limit && need <= limit) ncap = limit;
+    uint8_t *nb = ml_psram_malloc(ncap);
+    if (!nb) return false;
+    if (*buf) {
+        memcpy(nb, *buf, *cap);
+        free(*buf);
+    }
+    *buf = nb;
+    *cap = ncap;
+    return true;
+}
+
+static void log_map_health(cJSON *root) {
+    cJSON *health = cJSON_GetObjectItem(root, "Health");
+    if (health && cJSON_IsArray(health)) {
+        cJSON *h;
+        cJSON_ArrayForEach(h, health) {
+            if (cJSON_IsString(h) && h->valuestring && *h->valuestring) {
+                ESP_LOGW(TAG, "Control plane health: %s", h->valuestring);
+            }
+        }
+    }
+}
+
+static int lp_handle_message(microlink_t *ml, const char *json, size_t len) {
+    cJSON *update_json = json_parse_bounded_len(json, len);
+    if (!update_json) {
+        ESP_LOGW(TAG, "Long-poll message: JSON parse failed (%u bytes)", (unsigned)len);
+        /* esphome-tailcat: a lost update may have narrowed the ACLs. Drop every rule (nothing
+         * new gets in) and reconnect, which brings the full filter again. */
+        if (memmem(json, len, "\"PacketFilter", 13)) {
+            ESP_LOGW(TAG, "It carried a packet filter: filter cleared, reconnecting");
+            ml_filter_reset_owned(ml);   /* esphome-tailcat */
+            /* The reset also forgot our own addresses: make the receive path push them again. */
+            ml->filter_local_ip = 0;
+            ml->filter_local_ip6 = !ml->has_vpn_ip6;
+            return -1;
+        }
+        return 0;
+    }
+    ESP_LOGD(TAG, "Long-poll MapResponse update (%u bytes)", (unsigned)len);
+    log_map_health(update_json);
+
+    /* Update VPN IP if present */
+    cJSON *node = cJSON_GetObjectItem(update_json, "Node");
+    if (node) {
+        cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
+        if (addresses && addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
+        if (addresses && cJSON_GetArraySize(addresses) > 0) {
+            const char *addr = cJSON_GetArrayItem(addresses, 0)->valuestring;
+            if (addr) {
+                unsigned a, b, c, d;
+                if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
+                    uint32_t new_ip = (a << 24) | (b << 16) | (c << 8) | d;
+                    if (new_ip != ml->vpn_ip) {
+                        ml->vpn_ip = new_ip;
+                        ESP_LOGI(TAG, "VPN IP updated via long-poll");
+                    }
+                }
+            }
+        }
+    }
+
+    parse_peers_from_map_response(ml, update_json);
+    ml_filter_update_from_map_owned(ml, update_json);   /* esphome-tailcat */
+    ml_wg_mgr_wake(ml);
+
+    /* With streaming_map_fetch, DERPMap updates also arrive on this stream. */
+    if (ml->config.streaming_map_fetch) {
+        parse_derp_map_from_map(ml, update_json);
+    }
+    cJSON_Delete(update_json);
+    return 0;
+}
+
+/* Read one Noise frame and append its plaintext to ml->coord_st.lp.h2.
+ * Returns 1, 0 when there is no data yet (nothing consumed), or -1 on a
+ * hard error (the long-poll state has been reset). */
+static int lp_read_frame(microlink_t *ml, ml_noise_state_t *noise) {
+    /* Read the Noise header first and reserve exactly what this frame
+     * needs (Go servers write frames of at most 4 KB). A fixed 64 KB
+     * headroom turned into a 128 KB contiguous block as soon as a partial
+     * H2 frame was buffered, which boards without PSRAM can't provide. */
+    int ct_len = noise_recv_header(ml);
+    if (ct_len < 0) {
+        /* EAGAIN/EWOULDBLOCK with nothing consumed = no data yet = not an error */
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        lp_reset(ml);
+        return -1;
+    }
+    size_t pt_len = (size_t)ct_len - 16;
+    if (!lp_reserve(&ml->coord_st.lp.h2, &ml->coord_st.lp.h2_cap, ml->coord_st.lp.h2_len + pt_len, SIZE_MAX)) {
+        ESP_LOGE(TAG, "Long-poll: out of memory for H2 buffer");
+        ml->ctrl_alloc_failed = true;   /* esphome-tailcat */
+        lp_reset(ml);
+        return -1;
+    }
+    /* Decrypt the frame straight onto the end of the H2 buffer. The header
+     * is consumed, so any failure from here on is a hard error. */
+    int frame_len = noise_recv_payload(ml, noise, (uint16_t)ct_len, ml->coord_st.lp.h2 + ml->coord_st.lp.h2_len);
+    if (frame_len <= 0) {
+        lp_reset(ml);
+        return -1;  /* error, or an empty frame (as before) */
+    }
+    ml->coord_st.lp.h2_len += (size_t)frame_len;
+    return 1;
+}
+
+typedef struct {
+    uint32_t data_bytes;    /* DATA payload consumed, all streams (flow control) */
+    bool stream5_heard;     /* DATA on stream 5 */
+    bool stream5_closed;    /* END_STREAM/RST_STREAM on 5, or GOAWAY */
+} lp_h2_result_t;
+
+/* Consume every COMPLETE H2 frame in ml->coord_st.lp.h2 and keep a trailing partial
+ * one. Stream-5 DATA is appended to ml->coord_st.lp.msg; PING and SETTINGS are
+ * answered. Returns 0, or -1 on a protocol/size error (state reset). */
+static int lp_consume_h2(microlink_t *ml, ml_noise_state_t *noise, lp_h2_result_t *r) {
+    size_t pos = 0;
+    while (pos + 9 <= ml->coord_st.lp.h2_len) {
+        const uint8_t *fh = ml->coord_st.lp.h2 + pos;
+        uint32_t f_len = ((uint32_t)fh[0] << 16) | ((uint32_t)fh[1] << 8) | fh[2];
+        uint8_t f_type = fh[3];
+        uint8_t f_flags = fh[4];
+        uint32_t f_stream = ((uint32_t)(fh[5] & 0x7F) << 24) | ((uint32_t)fh[6] << 16) |
+                            ((uint32_t)fh[7] << 8) | fh[8];
+        if (f_len > LP_H2_MAX_FRAME) {
+            ESP_LOGE(TAG, "Long-poll: H2 frame length %lu over the %u limit; reconnecting",
+                     (unsigned long)f_len, (unsigned)LP_H2_MAX_FRAME);
+            lp_reset(ml);
+            return -1;
+        }
+        if (pos + 9 + f_len > ml->coord_st.lp.h2_len) break;  /* partial frame: wait for more */
+        const uint8_t *payload = fh + 9;
+
+        if (f_type == 0x00) {  /* DATA */
+            r->data_bytes += f_len;
+            if (f_stream == 5) {
+                r->stream5_heard = true;
+                if (f_len > 0) {
+                    size_t need = ml->coord_st.lp.msg_len + f_len + 1;
+                    bool too_big = need > (size_t)ML_JSON_BUFFER_SIZE;
+                    if (too_big ||
+                        !lp_reserve(&ml->coord_st.lp.msg, &ml->coord_st.lp.msg_cap, need,
+                                    (size_t)ML_JSON_BUFFER_SIZE)) {
+                        if (!too_big) ml->ctrl_alloc_failed = true;   /* esphome-tailcat */
+                        ESP_LOGE(TAG, "Long-poll message exceeds %u KB buffer; reconnecting",
+                                 (unsigned)(ML_JSON_BUFFER_SIZE / 1024));
+                        lp_reset(ml);
+                        return -1;
+                    }
+                    memcpy(ml->coord_st.lp.msg + ml->coord_st.lp.msg_len, payload, f_len);
+                    ml->coord_st.lp.msg_len += f_len;
+                }
+                if (f_flags & 0x01) {
+                    ESP_LOGW(TAG, "Long-poll stream ended by server (END_STREAM)");
+                    r->stream5_closed = true;
+                }
+            } else if (f_len > 0) {
+                ESP_LOGD(TAG, "H2 stream %lu DATA: %lu bytes (discarded)",
+                         (unsigned long)f_stream, (unsigned long)f_len);
+            }
+        } else if (f_type == 0x01 && f_stream == 5 && (f_flags & 0x01)) {
+            /* HEADERS with END_STREAM on 5: a response without a body (an
+             * error status) or trailers. Either way the stream is over. */
+            ESP_LOGW(TAG, "Long-poll stream ended by server (HEADERS END_STREAM)");
+            r->stream5_closed = true;
+        } else if (f_type == 0x06 && f_len == 8 && !(f_flags & 0x01)) {
+            /* PING from server: answer with PONG (same payload, ACK flag) */
+            uint8_t pong[17] = {0x00, 0x00, 0x08, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00};
+            memcpy(pong + 9, payload, 8);
+            noise_send(ml, noise, pong, sizeof(pong));
+            ESP_LOGD(TAG, "Sent HTTP/2 PONG in response to server PING");
+        } else if (f_type == 0x04 && !(f_flags & 0x01)) {
+            /* SETTINGS from server: ACK */
+            uint8_t settings_ack[9] = {0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00};
+            noise_send(ml, noise, settings_ack, sizeof(settings_ack));
+        } else if (f_type == 0x03) {
+            /* RST_STREAM. Node.Online tracks whether the long-poll stream (5)
+             * is open server-side, so a reset of stream 5 means we're about to
+             * be shown offline even though the connection still works. */
+            uint32_t err_code = f_len >= 4
+                ? ((uint32_t)payload[0] << 24 | (uint32_t)payload[1] << 16 |
+                   (uint32_t)payload[2] << 8 | payload[3])
+                : 0;
+            ESP_LOGW(TAG, "H2 RST_STREAM on stream %lu (error %lu)",
+                     (unsigned long)f_stream, (unsigned long)err_code);
+            if (f_stream == 5) {
+                r->stream5_closed = true;
+            }
+        } else if (f_type == 0x07) {
+            ESP_LOGW(TAG, "H2 GOAWAY received - server closing the connection");
+            r->stream5_closed = true;
+        }
+        pos += 9 + f_len;
+    }
+    if (pos > 0) {
+        memmove(ml->coord_st.lp.h2, ml->coord_st.lp.h2 + pos, ml->coord_st.lp.h2_len - pos);
+        ml->coord_st.lp.h2_len -= pos;
+    }
+    return 0;
+}
+
+/* Handle every complete length-prefixed MapResponse message in ml->coord_st.lp.msg and
+ * keep a trailing partial one. Returns 0, or -1 on a bad length (state reset). */
+static int lp_drain_messages(microlink_t *ml) {
+    size_t mpos = 0;
+    while (ml->coord_st.lp.msg_len - mpos >= 4) {
+        const uint8_t *m = ml->coord_st.lp.msg + mpos;
+        uint32_t mlen = (uint32_t)m[0] | ((uint32_t)m[1] << 8) |
+                        ((uint32_t)m[2] << 16) | ((uint32_t)m[3] << 24);
+        if (mlen > (uint32_t)ML_JSON_BUFFER_SIZE) {
+            ESP_LOGE(TAG, "Long-poll message length %lu invalid; reconnecting", (unsigned long)mlen);
+            lp_reset(ml);
+            return -1;
+        }
+        if (ml->coord_st.lp.msg_len - mpos - 4 < mlen) break;  /* incomplete message */
+        if (mlen > 0) {
+            if (lp_handle_message(ml, (const char *)(m + 4), mlen) < 0) {
+                lp_reset(ml);
+                return -1;
+            }
+        }
+        mpos += 4 + mlen;
+    }
+    if (mpos > 0) {
+        memmove(ml->coord_st.lp.msg, ml->coord_st.lp.msg + mpos, ml->coord_st.lp.msg_len - mpos);
+        ml->coord_st.lp.msg_len -= mpos;
+    }
+    return 0;
+}
+
+static void lp_send_window_update(microlink_t *ml, ml_noise_state_t *noise,
+                                  uint32_t bytes, bool stream5) {
+    if (bytes == 0) return;
+    uint8_t wu_buf[26];  /* 2 WINDOW_UPDATE frames: 13 bytes each */
+    int wu_len = ml_h2_build_window_update(wu_buf, 13, 0, bytes);
+    if (stream5) {
+        wu_len += ml_h2_build_window_update(wu_buf + wu_len, 13, 5, bytes);
+    }
+    if (wu_len > 0) noise_send(ml, noise, wu_buf, wu_len);
+}
+
+/* For streaming_map_fetch: blockingly read the first MapResponse (the full
+ * netmap) on stream 5 opened by do_start_long_poll(omit_peers=false), and
+ * parse Node / Peers / DERPMap from it.
+ *
+ * headscale-based controllers such as ZTL do not respond to Stream=false
+ * MapRequests, so this function fetches the initial netmap instead of
+ * do_fetch_peers. A Stream=true response keeps the stream open and never
+ * sends END_STREAM, so do_fetch_peers' END_STREAM detection cannot be used.
+ * Instead, message completion is detected via the 4-byte length prefix at
+ * the start of each message (the Tailscale/headscale map stream framing).
+ *
+ * The netmap is reassembled in the long-poll buffers (ml->coord_st.lp, reset by
+ * do_start_long_poll), so whatever the server wrote right behind it - a
+ * PeersRemoved / PeersChangedPatch / DERPMap delta, or the first part of
+ * one - is not dropped: complete messages are handled right after the
+ * netmap and partial ones stay queued for poll_map_update().
+ *
+ * The DERP connect request must be issued only after this function
+ * succeeds — in the reverse order we would try to connect to DERP without
+ * a DERPMap and fail (same symptom as getting stuck with Stream=false). */
+static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
+    int64_t t_map_start = esp_timer_get_time();
+
+    /* The initial netmap can be large, so wait up to 60 seconds (same as do_fetch_peers) */
+    coord_set_rcv_timeout(ml, 60000);
+
+    uint64_t recv_start_ms = ml_get_time_ms();
+    uint64_t last_progress_ms = recv_start_ms;
+    uint32_t window_consumed = 0;
+
+    size_t msg_len = 0;           /* Body length from the length prefix (0 = not yet known) */
+    size_t msg_off = 0;           /* Body start offset (= prefix length) */
+    bool msg_complete = false;
+    bool stream_closed = false;
+
+    for (int read_count = 0; read_count < 200 && !msg_complete && !stream_closed; read_count++) {
+        if (lp_read_frame(ml, noise) <= 0) break;  /* timeout, or error (state reset) */
+
+        /* Consume only complete H2 frames, in order. An H2 frame can span
+         * multiple Noise frames; a partial one stays in ml->coord_st.lp.h2. */
+        lp_h2_result_t h2 = {0};
+        if (lp_consume_h2(ml, noise, &h2) < 0) break;
+        window_consumed += h2.data_bytes;
+        stream_closed = h2.stream5_closed;
+
+        /* Message completion check: 4-byte length prefix at the start.
+         * Tailscale / headscale write it little-endian, but as a safeguard
+         * against implementation differences, try BE if the LE value is
+         * implausible; raw JSON without a prefix (starting with '{') is
+         * considered complete once it parses fully. */
+        const uint8_t *mb = ml->coord_st.lp.msg;
+        size_t have = ml->coord_st.lp.msg_len;
+        if (msg_len == 0 && have >= 5) {
+            size_t plen = 0;
+            if (map_json_offset(mb, have, &plen) == 4) {
+                msg_len = plen;
+                msg_off = 4;
+            }
+        }
+        if (msg_len > 0 && have >= msg_off + msg_len) {
+            msg_complete = true;
+            ESP_LOGI(TAG, "Initial netmap complete: %d bytes (%lums)",
+                     (int)msg_len, (unsigned long)(ml_get_time_ms() - recv_start_ms));
+        } else if (msg_len == 0 && have > 0 && mb[0] == '{') {
+            cJSON *probe = json_parse_bounded_len((const char *)mb, have);
+            if (probe) {
+                cJSON_Delete(probe);
+                msg_len = have;
+                msg_off = 0;
+                msg_complete = true;
+                ESP_LOGI(TAG, "Initial netmap complete (no length prefix): %d bytes",
+                         (int)msg_len);
+            }
+        }
+
+        uint64_t now = ml_get_time_ms();
+        if (!msg_complete && now - last_progress_ms > 5000) {
+            ESP_LOGI(TAG, "Initial netmap: %d of %d bytes so far (%lums elapsed)",
+                     (int)have, (int)(msg_off + msg_len), (unsigned long)(now - recv_start_ms));
+            last_progress_ms = now;
+        }
+
+        /* Every 32KB, replenish flow control with WINDOW_UPDATE (connection
+         * level + stream 5) so the server never stalls sending (same
+         * pattern as do_fetch_peers). */
+        if (window_consumed >= 32768) {
+            lp_send_window_update(ml, noise, window_consumed, true);
+            window_consumed = 0;
+        }
+    }
+
+    /* Restore the normal recv timeout (5 seconds) */
+    coord_set_rcv_timeout(ml, 5000);
+
+    /* Replenish the remaining flow control. Stream 5 stays open (the
+     * long-poll continues), so always replenish the stream level as well,
+     * not just the connection level. */
+    lp_send_window_update(ml, noise, window_consumed, true);
+
+    if (!msg_complete) {
+        ESP_LOGW(TAG, "Initial netmap not received (got %d bytes, stream %s)",
+                 (int)ml->coord_st.lp.msg_len, stream_closed ? "closed" : "open");
+        lp_reset(ml);
+        return -1;
+    }
+
+    /* Parse the body (skipping the prefix), cut at msg_len. */
+    cJSON *map_json = json_parse_bounded_len((const char *)ml->coord_st.lp.msg + msg_off, msg_len);
+    if (!map_json) {
+        const char *err = cJSON_GetErrorPtr();
+        ESP_LOGE(TAG, "Initial netmap JSON parse failed near: %.50s", err ? err : "unknown");
+        lp_reset(ml);
+        return -1;
+    }
+
+    /* Hand whatever follows the netmap to the long-poll reassembler. */
+    size_t used = msg_off + msg_len;
+    memmove(ml->coord_st.lp.msg, ml->coord_st.lp.msg + used, ml->coord_st.lp.msg_len - used);
+    ml->coord_st.lp.msg_len -= used;
+    /* The buffer grew to the netmap size; long-poll deltas are small, so
+     * don't hold that block for the whole session. lp_reserve() grows it
+     * again if a large delta arrives. */
+    if (ml->coord_st.lp.msg_cap > 8192 && ml->coord_st.lp.msg_len < 8192) {
+        uint8_t *nb = ml_psram_malloc(8192);
+        if (nb) {
+            memcpy(nb, ml->coord_st.lp.msg, ml->coord_st.lp.msg_len);
+            free(ml->coord_st.lp.msg);
+            ml->coord_st.lp.msg = nb;
+            ml->coord_st.lp.msg_cap = 8192;
+        }
+    }
+    if (ml->coord_st.lp.msg_len > 0 || ml->coord_st.lp.h2_len > 0) {
+        ESP_LOGI(TAG, "Initial netmap: %u message + %u H2 bytes after it kept for the long-poll",
+                 (unsigned)ml->coord_st.lp.msg_len, (unsigned)ml->coord_st.lp.h2_len);
+    }
+
+    /* Ingest self-node info / peers / DERPMap (via the same shared parsers
+     * as do_fetch_peers — the DERP connection relies on the DERPMap being
+     * reliably parsed here). */
+    log_map_health(map_json);
+    parse_self_node_from_map(ml, map_json);
+    parse_peers_from_map_response(ml, map_json);
+    ml_filter_update_from_map_owned(ml, map_json);   /* esphome-tailcat */
+    ml_wg_mgr_wake(ml);
+    parse_derp_map_from_map(ml, map_json);
+    cJSON_Delete(map_json);
+
+    /* Updates that arrived complete behind the netmap apply on top of it. */
+    if (lp_drain_messages(ml) < 0) return -1;
+
+    if (stream_closed) {
+        /* The netmap is applied, but this stream can't carry updates. */
+        ESP_LOGW(TAG, "Map stream closed by the server after the initial netmap");
+        lp_reset(ml);
+        return -1;
+    }
+
+    int64_t t_map_done = esp_timer_get_time();
+    ESP_LOGI(TAG, "[TIMING] Initial netmap recv+parse: %ld ms (%dKB)",
+             (long)((t_map_done - t_map_start) / 1000), (int)(msg_len / 1024));
+
     return 0;
 }
 
@@ -3495,11 +3070,7 @@ static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
     cJSON_AddStringToObject(root, "Compress", "");
 
     /* Hostinfo (required — control plane reads NetInfo from here) */
-    {
-        cJSON *hostinfo = build_hostinfo(ml);
-        if (!hostinfo) { cJSON_Delete(root); return -1; }
-        cJSON_AddItemToObject(root, "Hostinfo", hostinfo);
-    }
+    add_hostinfo(ml, root);
 
     /* Endpoints + EndpointTypes */
     int ep_count = add_endpoints_to_json(ml, root);
@@ -3509,21 +3080,6 @@ static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
     if (!json_str) return -1;
 
     size_t json_len = strlen(json_str);
-    /* Only when something changed (reference client: magicsock setEndpoints
-     * gates the control update with endpointSetsEqual). The periodic re-STUN
-     * every 23 s used to re-send an identical update each time -- a fresh
-     * H2 stream for us and a PeersChangedPatch pushed to every peer on the
-     * tailnet -- with nothing new in it. The hash is over the whole request
-     * (endpoints, NetInfo, Hostinfo), and is reset on every (re)connect so
-     * a new map session always gets the set once. */
-    uint32_t ep_hash = 2166136261u;
-    for (size_t i = 0; i < json_len; i++) { ep_hash ^= (uint8_t)json_str[i]; ep_hash *= 16777619u; }
-    if (ep_hash == ml->last_ep_update_hash) {
-        ESP_LOGD(TAG, "Endpoint update unchanged (%d endpoints, %d bytes), not re-sent", ep_count, (int)json_len);
-        free(json_str);
-        return 0;
-    }
-    ml->netinfo_dirty = false;
     ESP_LOGI(TAG, "Endpoint update: %d bytes, %d endpoints (Stream=false, OmitPeers=true)",
              (int)json_len, ep_count);
 
@@ -3541,7 +3097,7 @@ static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
     int h2_pos = 0;
     int hdr_len = ml_h2_build_headers_frame(h2_buf, json_len + 512,
                                               "POST", "/machine/map",
-                                              CTRL_HOST_HDR(ml), "application/json",
+                                              CTRL_AUTHORITY(ml), "application/json",
                                               sid, false);
     if (hdr_len < 0) { free(json_str); free(h2_buf); return -1; }
     h2_pos += hdr_len;
@@ -3560,625 +3116,55 @@ static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
     }
     free(h2_buf);
 
-    ESP_LOGI(TAG, "Endpoint update sent on H2 stream %lu", (unsigned long)sid);
-    ml->last_ep_update_hash = ep_hash;
+    ESP_LOGD(TAG, "Endpoint update sent on H2 stream %lu", (unsigned long)sid);
     /* Response body is discarded — server may send empty response or
      * we'll consume it in the next poll_map_update() iteration.
      * Only the HTTP status code matters (200 = success). */
     return 0;
 }
 
-/* Try to read one incremental MapResponse update (non-blocking) */
-/* Apply one fully-decoded MapResponse from the long-poll stream.
- * Extracted from poll_map_update so the caller can drive it once per COMPLETE message rather than
- * once per socket read. See the reassembly note on microlink_t::lp_acc. */
-/* ISO 8601 "YYYY-MM-DDTHH:MM:SS[.frac]Z" -> Unix epoch seconds (no leap seconds). */
-static bool iso8601_to_epoch(const char *str, int64_t *out) {
-    int yr, mo, dy, hr, mn, sc;
-    if (!str || sscanf(str, "%d-%d-%dT%d:%d:%d", &yr, &mo, &dy, &hr, &mn, &sc) < 6)
-        return false;
-    /* esphome-tailcat fix: the date comes from the control server. The year loop below ran
-     * once per year up to 2^31, and hr * 3600 could overflow, so out-of-range fields are
-     * refused. A year before 1970 is Go's zero time ("0001-01-01", no key expiry): epoch 0,
-     * as before. */
-    if (yr < 1970) { *out = 0; return true; }
-    if (yr > 9999 || mo < 1 || mo > 12 || dy < 1 || dy > 31 ||
-        hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 60)
-        return false;
-    int64_t days = 0;
-    for (int y = 1970; y < yr; y++)
-        days += (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 366 : 365;
-    static const int mdays[] = {0,31,28,31,30,31,30,31,31,30,31,30,31};
-    for (int m = 1; m < mo && m <= 12; m++) {
-        days += mdays[m];
-        if (m == 2 && (yr % 4 == 0 && (yr % 100 != 0 || yr % 400 == 0))) days++;
-    }
-    days += dy - 1;
-    *out = days * 86400 + (int64_t)hr * 3600 + mn * 60 + sc;
-    return true;
-}
-
-/* The control plane's clock, advanced from the last ControlTime we received; 0 if none yet. */
-static int64_t control_now(const microlink_t *ml) {
-    if (ml->control_time_epoch == 0) return 0;
-    return ml->control_time_epoch + (int64_t)((ml_get_time_ms() - ml->control_time_rx_ms) / 1000);
-}
-
-/* Our own node key has expired: the control plane says so (Node.Expired), or
- * KeyExpiry has passed by the control plane's clock - the reference client
- * computes it the same way, the flag itself is not sent. Do what we do for
- * RegisterResponse.NodeKeyExpired: a new key, saved, and the application
- * restarts the instance so it registers with it right away - instead of
- * sitting "connected" with the peers already gone until the control plane
- * drops the map session (about two minutes on Tailscale SaaS) and only the
- * re-registration after that finds out. */
-static void check_key_expired(microlink_t *ml, bool expired_flag) {
-    int64_t cnow = control_now(ml);
-    bool expired = expired_flag ||
-                   (ml->key_expiry_epoch > 0 && cnow > 0 && cnow >= ml->key_expiry_epoch);
-    if (expired && !ml->key_expired && !ml->restart_requested) {
-        ESP_LOGW(TAG, "Node key expired (%s) - a new one is saved, the instance has to be restarted",
-                 expired_flag ? "Node.Expired" : "KeyExpiry reached by the control clock");
-        ml_rotate_node_key(ml);
-        ml->restart_requested = true;   /* once per instance: the new one registers with the new key */
-    }
-    ml->key_expired = expired;
-}
-
-/* MapResponse.ControlTime + our Node's KeyExpiry/Expired - from the initial map and from
- * stream updates alike (a key expiry set through the admin console arrives on the stream). */
-static void self_node_expiry(microlink_t *ml, cJSON *resp, cJSON *node) {
-    cJSON *ct = cJSON_GetObjectItem(resp, "ControlTime");
-    int64_t epoch;
-    if (ct && cJSON_IsString(ct) && iso8601_to_epoch(ct->valuestring, &epoch)) {
-        ml->control_time_epoch = epoch;
-        ml->control_time_rx_ms = ml_get_time_ms();
-    }
-    bool expired_flag = false;
-    if (node) {
-        cJSON *key_expiry = cJSON_GetObjectItem(node, "KeyExpiry");
-        if (key_expiry && cJSON_IsString(key_expiry) && iso8601_to_epoch(key_expiry->valuestring, &epoch)) {
-            if (epoch != ml->key_expiry_epoch) {
-                ml->key_expiry_epoch = epoch;
-                ESP_LOGI(TAG, "Key expiry: %s (epoch %lld, control clock %lld)", key_expiry->valuestring,
-                         (long long)epoch, (long long)control_now(ml));
-            }
-        }
-        cJSON *expired = cJSON_GetObjectItem(node, "Expired");
-        expired_flag = expired && cJSON_IsTrue(expired);
-    }
-    check_key_expired(ml, expired_flag);
-}
-
-static void apply_long_poll_map(microlink_t *ml, cJSON *update_json) {
-    ESP_LOGI(TAG, "Long-poll MapResponse update received");
-
-    /* Update VPN IP if present */
-    cJSON *node = cJSON_GetObjectItem(update_json, "Node");
-    self_node_expiry(ml, update_json, node);
-    map_apply_filter(update_json);   /* esphome-tailcat: the tailnet's ACLs */
-    if (node) {
-        cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
-        if (addresses && cJSON_GetArraySize(addresses) > 0) {
-            const char *addr = cJSON_GetArrayItem(addresses, 0)->valuestring;
-            if (addr) {
-                unsigned a, b, c, d;
-                if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
-                    uint32_t new_ip = (a << 24) | (b << 16) | (c << 8) | d;
-                    if (new_ip != ml->vpn_ip) {
-                        ml->vpn_ip = new_ip;
-                        ESP_LOGI(TAG, "VPN IP updated via long-poll");
-                    }
-                }
-            }
-        }
-    }
-
-    /* Parse peer updates */
-    map_sliced_peers(ml);            /* small-RAM mode only (#48); no-op otherwise */
-    parse_peers_from_map_response(ml, update_json);
-
-    /* The DERPMap can arrive on the stream too - Headscale >= 0.26 delivers the ENTIRE initial
-     * netmap here (the non-streaming fetch returns an empty body, see do_map_exchange). Parse it
-     * and kick the DERP I/O task if it has not connected yet. */
-    bool derp_seen = parse_derp_map_from_response(ml, update_json);
-    if (map_sliced_derp(ml)) derp_seen = true;   /* small-RAM mode only (#48) */
-    if (derp_seen && !ml->derp.connected) {
-        ESP_LOGI(TAG, "DERPMap arrived via long-poll - signaling DERP connect");
-        xEventGroupSetBits(ml->events, ML_EVT_DERP_CONNECT_REQ);
-    }
-}
-
-/* Append one stream-5 DATA payload to the long-poll reassembly buffer.
- * MUST be called for EVERY stream-5 DATA frame in a read, not just the last one:
- * a single read can carry several, and keeping only the last leaves the
- * accumulator starting mid-message, which then mis-reads JSON bytes as a length
- * prefix. (Observed on hardware: "implausible message size 808333626" - that is
- * the ASCII ":1.0" read as a little-endian uint32.) */
-/* Returns false when the bytes could not be stored. They are then missing
- * from a length-prefixed stream, so the caller must end the session. */
-static bool lp_acc_append(microlink_t *ml, const uint8_t *data, size_t len) {
-    if (!data || len == 0) return true;
-    if (!ml->lp_acc) { ml->lp_acc_len = 0; ml->lp_acc_cap = 0; }
-    if (ml->lp_skip > 0) {
-        /* #48: still inside a message that did not fit (see below) - drop it. */
-        size_t n = len < ml->lp_skip ? len : ml->lp_skip;
-        ml->lp_skip -= n;
-        data += n;
-        len -= n;
-        if (len == 0) return true;
-    }
-    if (ml->lp_acc_len + len > ML_JSON_BUFFER_SIZE) {
-        ESP_LOGW(TAG, "long-poll accumulator would overflow (%u + %u) - resetting",
-                 (unsigned)ml->lp_acc_len, (unsigned)len);
-        ml->lp_acc_len = 0;
-        if (len > ML_JSON_BUFFER_SIZE) return true;   /* dropped, as before */
-    }
-    /* +1: the drain loop NUL-terminates in place at ps[size], which is one
-     * past the last message byte. A message ending exactly at the buffer
-     * end would otherwise write one byte past the allocation, and `size`
-     * comes off the wire. */
-    size_t need = ml_small_ram() ? ml->lp_acc_len + len + 1     /* #48: what is pending */
-                                 : (size_t)ML_JSON_BUFFER_SIZE + 1;   /* fixed, once */
-    if (need > ml->lp_acc_cap) {
-        uint8_t *next = ml_realloc_prefer_psram(ml->lp_acc, need);
-        if (!next && ml_small_ram()) {
-            /* #48: no room for this message. The stream is length-prefixed and
-             * the accumulator always starts at a message boundary, so the
-             * message can be skipped WITHOUT losing alignment: read its size,
-             * then discard exactly that many bytes. The session stays up and
-             * this one netmap update is not applied (small deltas still are).
-             * Only possible while the 4-byte prefix is in hand and no earlier
-             * complete message is waiting in the accumulator. */
-            uint8_t pfx[4];
-            size_t have = ml->lp_acc_len + len;
-            if (have >= 4) {
-                for (size_t i = 0; i < 4; i++) {
-                    pfx[i] = i < ml->lp_acc_len ? ml->lp_acc[i] : data[i - ml->lp_acc_len];
-                }
-                uint32_t size = (uint32_t)pfx[0] | ((uint32_t)pfx[1] << 8) |
-                                ((uint32_t)pfx[2] << 16) | ((uint32_t)pfx[3] << 24);
-                size_t msg_total = 4 + (size_t)size;
-                if (size >= 2 && size <= ML_JSON_BUFFER_SIZE - 4 && msg_total > ml->lp_acc_len) {
-                    ESP_LOGW(TAG, "netmap update of %u bytes does not fit in free memory "
-                                  "(internal free %u KB, largest block %u KB) - skipped",
-                             (unsigned)size,
-                             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
-                             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
-                    if (ml->lp_full_map_owed) {
-                        /* #90: this was the map that stood in for the fetch
-                         * skipped at the reconnect. Without it nothing brings
-                         * in what changed while the control connection was
-                         * down (new peers, new keys); only a fetch with a free
-                         * heap can, and that takes a full stop + start. */
-                        ml->lp_full_map_owed = false;
-                        ml->map_stale = true;
-                    }
-                    size_t in_data = msg_total - ml->lp_acc_len;   /* bytes of it in `data` and beyond */
-                    free(ml->lp_acc);
-                    ml->lp_acc = NULL;
-                    ml->lp_acc_len = 0;
-                    ml->lp_acc_cap = 0;
-                    if (in_data >= len) {
-                        ml->lp_skip = in_data - len;
-                        return true;
-                    }
-                    /* The message ends inside this chunk; what follows starts the next one. */
-                    return lp_acc_append(ml, data + in_data, len - in_data);
-                }
-            }
-        }
-        if (!next) {
-            log_alloc_failure("long-poll accumulator", need);
-            free(ml->lp_acc);
-            ml->lp_acc = NULL;
-            ml->lp_acc_len = 0;
-            ml->lp_acc_cap = 0;
-            return false;
-        }
-        ml->lp_acc = next;
-        ml->lp_acc_cap = need;
-    }
-    memcpy(ml->lp_acc + ml->lp_acc_len, data, len);
-    ml->lp_acc_len += len;
-    return true;
-}
-
-/* Keep `left` bytes of a not-yet-complete HTTP/2 frame for the next read.
- * With PSRAM the carry buffer is a fixed 64 KB allocated once; without (#48)
- * it is exactly as large as what is carried. Returns false if it cannot be
- * stored (h2_acc_len is then 0). */
-static bool h2_acc_store(microlink_t *ml, const uint8_t *src, size_t left) {
-    if (left <= 65536) {
-        size_t need = ml_small_ram() ? (left ? left : 1) : 65536;
-        if (need > ml->h2_acc_cap || !ml->h2_acc) {
-            uint8_t *next = ml_realloc_prefer_psram(ml->h2_acc, need);
-            if (next) {
-                ml->h2_acc = next;
-                ml->h2_acc_cap = need;
-            } else {
-                free(ml->h2_acc);
-                ml->h2_acc = NULL;
-                ml->h2_acc_cap = 0;
-            }
-        }
-        if (ml->h2_acc) {
-            memcpy(ml->h2_acc, src, left);
-            ml->h2_acc_len = left;
-            return true;
-        }
-    }
-    ml->h2_acc_len = 0;
-    return false;
-}
-
 static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
-    /* Use select() to check if data is available before blocking in recv */
-    fd_set readfds;
-    FD_ZERO(&readfds);
-    struct timeval tv = { .tv_sec = 0, .tv_usec = 50000 };  /* 50ms */
-    int sel;
-    /* Peek TLS-buffered bytes first: mbedtls may already hold decrypted bytes
-     * even when the underlying socket has none, in which case select() would
-     * sit on the wire while data is ready to read.  esp_tls_get_bytes_avail
-     * returns ssize_t and is negative on error — treat that as "nothing
-     * buffered" and fall through to select() instead of letting a -1 wrap
-     * around to SIZE_MAX and spin the loop on a dead handle. */
-    if (ml->use_tls && ml->coord_tls) {
-        ssize_t avail = esp_tls_get_bytes_avail(ml->coord_tls);
-        int peek_fd = ml_conn_sockfd(ml);
-        if (avail > 0) {
-            sel = 1;
-            if (peek_fd >= 0) FD_SET(peek_fd, &readfds);  /* for downstream consumers */
-        } else if (peek_fd < 0) {
-            sel = 0;
-        } else {
-            FD_SET(peek_fd, &readfds);
-            sel = ml_select_fds(peek_fd + 1, &readfds, NULL, NULL, &tv);
-        }
-    } else {
+#ifdef CONFIG_ML_CTRL_TLS
+    /* Decrypted bytes may already sit in the TLS layer with nothing left
+     * on the socket — select() alone would miss them. */
+    if (ml_coord_tls_pending(ml) == 0)
+#endif
+    {
+        fd_set readfds;
+        FD_ZERO(&readfds);
         FD_SET(ml->coord_sock, &readfds);
-        sel = ml_select_fds(ml->coord_sock + 1, &readfds, NULL, NULL, &tv);
+        /* Data wakes select() at once; the timeout only paces the loop's
+         * periodic work (PINGs every 5 s, STUN, watchdog) and stop checks. */
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+        int sel = ml_select_fds(ml->coord_sock + 1, &readfds, NULL, NULL, &tv);
+        if (sel <= 0) return 0;  /* No data available or error */
     }
-    if (sel <= 0) return 0;  /* No data available or error */
 
     /* Data available — set short recv timeout for partial frame safety */
-    struct timeval tv_recv = { .tv_sec = 2, .tv_usec = 0 };
-    ml_setsockopt(ml_conn_sockfd(ml), SOL_SOCKET, SO_RCVTIMEO, &tv_recv, sizeof(tv_recv));
+    coord_set_rcv_timeout(ml, 2000);
 
-    /* 65536 for the read itself, plus room for a carried partial frame in front
-     * of it. noise_recv() abandons a frame mid-stream if its plaintext exceeds
-     * the window it was given (it has already consumed the Noise header by
-     * then), so the window must never shrink below the largest plaintext the
-     * peer can send. Sizing the buffer this way keeps the recv window at a full
-     * 65536 no matter how much is carried. */
-    const size_t frame_cap = 65536 + ML_H2_MAX_FRAME_LEN + 9;
-    /* #48: with PSRAM this is one fixed frame_cap allocation, as before.
-     * Without, a 96 KB block does not exist in internal RAM (an ESP32-C3 has a
-     * ~20 KB largest block once connected), and a typical long-poll frame is a
-     * few hundred bytes - so start with just the carry and let the receive grow
-     * the buffer to the frame the Noise header announces. The recv window is
-     * still the full frame_cap either way. */
-    const bool small_ram = ml_small_ram();
-    const size_t carry_in = (ml->h2_acc && ml->h2_acc_len > 0 && ml->h2_acc_len <= frame_cap)
-                            ? ml->h2_acc_len : 0;
-    uint8_t *frame_buf = NULL;
-    size_t frame_buf_cap = 0;
-    if (!small_ram) {
-        frame_buf = ml_psram_malloc(frame_cap);
-        if (!frame_buf) return 0;
-        frame_buf_cap = frame_cap + 1;   /* nothing is written past frame_cap */
-    } else if (carry_in > 0) {
-        /* The carry buffer becomes the frame buffer: no copy, no second block. */
-        frame_buf = ml->h2_acc;
-        frame_buf_cap = ml->h2_acc_cap;
-        ml->h2_acc = NULL;
-        ml->h2_acc_cap = 0;
-    }
+    int rf = lp_read_frame(ml, noise);
+    if (rf <= 0) return rf;  /* 0 = no data yet, -1 = error / connection closed */
 
-    /* Prepend bytes left over from the previous read. An H2 DATA frame whose
-     * payload straddles a read boundary used to be dropped outright by the
-     * `pos + f_len > frame_len` break below, so its head was lost and every
-     * byte after it was mis-parsed as the start of a new message. */
-    const size_t carry = carry_in;             /* 0 if it would not fit; cannot happen */
-    if (carry && !small_ram) memcpy(frame_buf, ml->h2_acc, carry);
-    ml->h2_acc_len = 0;
+    lp_h2_result_t h2 = {0};
+    if (lp_consume_h2(ml, noise, &h2) < 0) return -1;
 
-    int rcvd = noise_recv_into(ml, noise, &frame_buf, carry, &frame_buf_cap, frame_cap, small_ram);
-    int frame_len = (rcvd > 0) ? rcvd + (int)carry : rcvd;
+    /* Replenish HTTP/2 flow control (connection + stream level). */
+    lp_send_window_update(ml, noise, h2.data_bytes, h2.stream5_heard);
 
-    if (rcvd <= 0 && carry > 0) {
-        /* Nothing new this time - keep what we had for the next read. */
-        if (small_ram) {
-            /* frame_buf IS the carry buffer (possibly regrown): hand it back. */
-            free(ml->h2_acc);
-            ml->h2_acc = frame_buf;
-            ml->h2_acc_cap = frame_buf_cap;
-            ml->h2_acc_len = carry;
-            frame_buf = NULL;
-        } else if (ml->h2_acc) {
-            memcpy(ml->h2_acc, frame_buf, carry);   /* same 64 KB buffer it came from */
-            ml->h2_acc_len = carry;
-        }
-    }
+    /* Extract complete length-prefixed MapResponse messages. */
+    if (lp_drain_messages(ml) < 0) return -1;
 
-    if (rcvd == ML_NOISE_RECV_DESYNC) {
-        /* Not "no data": the stream is misaligned (allocators do not set
-         * errno, so a stale EAGAIN must not be consulted here). */
-        free(frame_buf);
+    if (h2.stream5_closed) {
+        /* Reconnect now rather than waiting for the watchdog. */
+        lp_reset(ml);
         return -1;
     }
-    if (frame_len <= 0) {
-        free(frame_buf);
-        int saved_errno = errno;
-        /* EAGAIN/EWOULDBLOCK = no data yet = not an error */
-        if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) return 0;
-        return frame_len;  /* Real error or connection closed */
-    }
 
-    /* Extract DATA frame payload from H2 frames, track flow control */
-    bool proto_err = false;
-    uint32_t total_data_bytes = 0;
-    uint32_t data_stream_id = 0;
-    int pos = 0;
-
-    while (pos + 9 <= frame_len) {
-        uint32_t f_len = (frame_buf[pos] << 16) | (frame_buf[pos + 1] << 8) | frame_buf[pos + 2];
-        uint8_t f_type = frame_buf[pos + 3];
-        uint8_t f_flags = frame_buf[pos + 4];
-        uint32_t f_stream = ((frame_buf[pos + 5] & 0x7F) << 24) | (frame_buf[pos + 6] << 16) |
-                             (frame_buf[pos + 7] << 8) | frame_buf[pos + 8];
-        pos += 9;
-
-        /* A 24-bit length field can claim up to 16 MB, which can never be
-         * satisfied from a 64 KB read buffer: we would carry forever, shrink
-         * the read window to zero and stall until the watchdog fires. Treat an
-         * unsatisfiable frame as a protocol error. */
-        if (f_len > ML_H2_MAX_FRAME_LEN) {
-            ESP_LOGE(TAG, "H2 frame length %lu exceeds %d - framing is unrecoverable, "
-                          "dropping the session", (unsigned long)f_len, ML_H2_MAX_FRAME_LEN);
-            ml->h2_acc_len = 0;
-            ml->lp_acc_len = 0;
-            /* Do NOT fall through to the trailing-bytes carry below: `pos` is
-             * already past this frame's header and its payload is still in the
-             * buffer, so carrying it would re-inject the very bytes we just
-             * rejected and desync every subsequent read. Once H2 framing is
-             * lost there is no way back within the session - close it and let
-             * the coord state machine reconnect. */
-            proto_err = true;
-            break;
-        }
-
-        if (pos + (int)f_len > frame_len) {
-            /* Partial frame: stash the header AND the bytes we do have, so the
-             * next read completes it. Dropping it here is what desynchronised
-             * the message reader - see the h2_acc comment above. */
-            size_t start = (size_t)pos - 9;          /* include the 9-byte header */
-            size_t left  = (size_t)frame_len - start;
-            if (!h2_acc_store(ml, frame_buf + start, left)) {
-                ESP_LOGW(TAG, "H2: cannot carry %u-byte partial frame - dropping",
-                         (unsigned)left);
-            }
-            break;
-        }
-
-        if (f_type == 0x00) {  /* DATA frame */
-            total_data_bytes += f_len;
-            if (f_stream == 5) {
-                /* Long-poll MapResponse data (stream 5) — parse as JSON.
-                 * Any DATA here (incl. the ~60 s mapSession keepalives) is
-                 * proof the server-side mapSession is alive: feed the
-                 * stream-liveness clock the COORD_LONG_POLL watchdog reads. */
-                ml->ctrl_stream_rx_ms = ml_get_time_ms();
-                data_stream_id = f_stream;
-                /* Append EVERY stream-5 DATA frame - see lp_acc_append(). */
-                if (!lp_acc_append(ml, frame_buf + pos, f_len)) {
-                    /* Bytes of a length-prefixed message are gone: the
-                     * session cannot be continued (see the drain loop). */
-                    ml->h2_acc_len = 0;
-                    proto_err = true;
-                    break;
-                }
-                if (f_flags & 0x01) {
-                    /* END_STREAM: the server finished the map session; nothing
-                     * more will ever arrive on this stream. Drain what came
-                     * with it below, then open a new session
-                     * (Csontikka/microlink eb63b97). */
-                    ESP_LOGW(TAG, "H2 END_STREAM on the long-poll - the server closed the map session, reconnecting");
-                    proto_err = true;
-                }
-            } else if (f_len > 0) {
-                /* Endpoint update response (stream 7+) — discard body */
-                ESP_LOGD(TAG, "H2 stream %lu DATA: %lu bytes (discarded)",
-                         (unsigned long)f_stream, (unsigned long)f_len);
-            }
-        } else if (f_type == 0x06 && f_len == 8 && !(f_flags & 0x01)) {
-            /* HTTP/2 PING from server — respond with PONG (same payload, ACK flag) */
-            uint8_t pong[17];
-            pong[0] = 0x00; pong[1] = 0x00; pong[2] = 0x08;
-            pong[3] = 0x06; pong[4] = 0x01;
-            pong[5] = 0x00; pong[6] = 0x00; pong[7] = 0x00; pong[8] = 0x00;
-            memcpy(pong + 9, frame_buf + pos, 8);
-            noise_send(ml, noise, pong, sizeof(pong));
-            ESP_LOGI(TAG, "Sent HTTP/2 PONG in response to server PING");
-        } else if (f_type == 0x04 && !(f_flags & 0x01)) {
-            /* HTTP/2 SETTINGS from server — respond with SETTINGS ACK */
-            uint8_t settings_ack[9] = {0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00};
-            noise_send(ml, noise, settings_ack, sizeof(settings_ack));
-        } else if (f_type == 0x03 || f_type == 0x07) {
-            /* RST_STREAM (0x03) on the long-poll stream, or a connection-level
-             * GOAWAY (0x07): the server has closed the map session. Node.Online
-             * on the admin console tracks exactly this stream, so from here on
-             * the node is shown offline while PINGs and endpoint updates on the
-             * other streams keep the transport looking alive. Both frames used
-             * to fall through unrecognised; reconnect now instead of waiting for
-             * the stream-liveness watchdog (upstream microlink PR #40). */
-            uint32_t err_code = f_len >= 4
-                ? ((uint32_t)frame_buf[pos] << 24 | (uint32_t)frame_buf[pos + 1] << 16 |
-                   (uint32_t)frame_buf[pos + 2] << 8 | frame_buf[pos + 3])
-                : 0;
-            if (f_type == 0x07) {
-                ESP_LOGW(TAG, "H2 GOAWAY from the control plane (error %lu) - reconnecting",
-                         (unsigned long)err_code);
-                ml->h2_acc_len = 0;
-                ml->lp_acc_len = 0;
-                proto_err = true;
-                break;
-            }
-            ESP_LOGW(TAG, "H2 RST_STREAM on stream %lu (error %lu)%s",
-                     (unsigned long)f_stream, (unsigned long)err_code,
-                     f_stream == 5 ? " - the map session is gone, reconnecting" : "");
-            if (f_stream == 5) {
-                ml->h2_acc_len = 0;
-                ml->lp_acc_len = 0;
-                proto_err = true;
-                break;
-            }
-        }
-        pos += f_len;
-    }
-
-    /* A read can also end mid-HEADER (1-8 bytes of the 9-byte prefix). The loop
-     * above stops on `pos + 9 <= frame_len`, so those bytes would be dropped and
-     * desynchronise the stream exactly as a split payload does. Carry them too. */
-    if (!proto_err && pos < frame_len && ml->h2_acc_len == 0) {
-        size_t left = (size_t)frame_len - (size_t)pos;
-        h2_acc_store(ml, frame_buf + pos, left);
-    }
-
-    /* Send HTTP/2 WINDOW_UPDATE to replenish flow control after receiving DATA.
-     * Without this, the server's send window exhausts and the connection stalls.
-     * Must send for BOTH connection-level (stream 0) AND stream-level. (v1 reference) */
-    if (total_data_bytes > 0) {
-        uint8_t wu_buf[26];  /* 2 WINDOW_UPDATE frames: 13 bytes each */
-        /* Connection-level (stream 0) */
-        int wu_len = ml_h2_build_window_update(wu_buf, 13, 0, total_data_bytes);
-        /* Stream-level */
-        if (data_stream_id > 0) {
-            wu_len += ml_h2_build_window_update(wu_buf + wu_len, 13,
-                                                  data_stream_id, total_data_bytes);
-        }
-        noise_send(ml, noise, wu_buf, wu_len);
-    }
-
-    /* ---- Reassemble and drain complete messages ---------------------------------------------
-     * Framing per tailscale/control/controlclient/direct.go:1304-1311:
-     *     var siz [4]byte; io.ReadFull(body, siz[:])
-     *     size := binary.LittleEndian.Uint32(siz[:])
-     *     msg := make([]byte, size); io.ReadFull(body, msg)
-     * i.e. a 4-byte LITTLE-ENDIAN length followed by exactly that many bytes. The reference is a
-     * framed reader by construction and cannot half-read a message; this makes ours one too.
-     *
-     * Previously this function pointed at whichever stream-5 DATA frame happened to be last in one
-     * read, so any MapResponse spanning more than one frame failed cJSON_Parse and was dropped
-     * SILENTLY - with ctrl_stream_rx_ms already stamped above, so every liveness signal stayed green
-     * while netmap updates were lost. Compression is disabled (Compress: ""), so responses arrive at
-     * full size and spanning is the normal case for anything but a keepalive. */
-    if (ml->lp_acc && ml->lp_acc_len >= 4) {
-        size_t consumed = 0;
-        for (;;) {
-            size_t avail = ml->lp_acc_len - consumed;
-            if (avail < 4) break;
-            uint8_t *m = ml->lp_acc + consumed;
-            uint32_t size = (uint32_t)m[0] | ((uint32_t)m[1] << 8) |
-                            ((uint32_t)m[2] << 16) | ((uint32_t)m[3] << 24);
-            /* Must be `- 4`: the accumulator holds ML_JSON_BUFFER_SIZE bytes and
-             * a message occupies 4 + size, so anything larger can never complete
-             * and would churn the buffer forever. */
-            if (size == 0 || size > ML_JSON_BUFFER_SIZE - 4) {
-                /* An unsatisfiable size means the length-prefixed stream is out
-                 * of frame. Discarding the buffer does NOT realign it - the next
-                 * read still lands mid-message while ctrl_stream_rx_ms keeps
-                 * getting stamped, so the node would sit wedged with every
-                 * liveness signal green. Same reasoning as the oversized-H2
-                 * guard above: once framing is lost there is no recovery within
-                 * the session - close it and let the coord state machine
-                 * reconnect. */
-                ESP_LOGE(TAG, "long-poll: implausible message size %lu ('%c%c%c%c') - "
-                              "stream out of frame, dropping the session (%u buffered bytes)",
-                         (unsigned long)size,
-                         isprint(m[0]) ? m[0] : '.', isprint(m[1]) ? m[1] : '.',
-                         isprint(m[2]) ? m[2] : '.', isprint(m[3]) ? m[3] : '.',
-                         (unsigned)ml->lp_acc_len);
-                ml->lp_acc_len = 0;
-                ml->h2_acc_len = 0;
-                consumed = 0;
-                proto_err = true;
-                break;
-            }
-            if (avail < 4 + (size_t)size) break;   /* incomplete - keep for the next read */
-
-            char *ps = (char *)m + 4;
-            char saved = ps[size];
-            ps[size] = '\0';
-            s_map_text = NULL;
-            cJSON *update_json;
-            if (small_ram) {
-                update_json = map_parse_small_root(ps, size);   /* #48 */
-                if (update_json) { s_map_text = ps; s_map_text_len = size; }
-            } else {
-                update_json = json_parse_bounded(ps);
-            }
-            ps[size] = saved;
-            if (update_json) {
-                if (ml->lp_full_map_owed) {
-                    /* Did the full map arrive (and fit)? Without PSRAM the
-                     * Peers array is not in the cJSON root - it is walked
-                     * from the text - so look for the member there. */
-                    bool full_map;
-                    if (small_ram) {
-                        ml_json_slice pv;
-                        full_map = s_map_text && map_find_member(s_map_text, s_map_text_len, "Peers", &pv) && pv.begin != NULL;
-                    } else {
-                        full_map = cJSON_GetObjectItem(update_json, "Peers") != NULL;
-                    }
-                    if (full_map) ml->lp_full_map_owed = false;
-                }
-                apply_long_poll_map(ml, update_json);
-                cJSON_Delete(update_json);
-                s_map_text = NULL;
-                /* A home-region change made from a streamed DERPMap: the
-                 * control plane gets the new NetInfo now, not at the next
-                 * reconnect. (The full-netmap path is followed by the
-                 * initial endpoint update anyway.) */
-                if (ml->netinfo_dirty) do_send_endpoint_update(ml, noise);
-            } else {
-                ESP_LOGW(TAG, "long-poll: %lu-byte message failed to parse", (unsigned long)size);
-                /* esphome-tailcat: it may have narrowed the ACLs. Allow nothing new, and
-                 * start a new map session, whose first map resends the whole filter. */
-                if (memmem(ps, size, "\"PacketFilter", 13)) filter_lost();
-            }
-            if (s_filter_lost && !proto_err) {   /* once per connection */
-                s_filter_lost = false;
-                /* Two tries; a policy that never fits this board would otherwise reconnect
-                 * for ever. After that the device stays up and allows nothing new. */
-                if (s_filter_lost_streak < 2) {
-                    s_filter_lost_streak++;
-                    ESP_LOGW(TAG, "long-poll: packet filter lost, reconnecting to fetch it again");
-                    proto_err = true;
-                } else if (s_filter_lost_streak == 2) {
-                    s_filter_lost_streak++;
-                    ESP_LOGE(TAG, "Packet filter still unreadable (too large for this board?): "
-                                  "no new connections from tailnet peers until it changes");
-                }
-            }
-            consumed += 4 + size;
-        }
-        if (consumed > 0 && consumed <= ml->lp_acc_len) {
-            memmove(ml->lp_acc, ml->lp_acc + consumed, ml->lp_acc_len - consumed);
-            ml->lp_acc_len -= consumed;
-        }
-    }
-    if (small_ram && ml->lp_acc && ml->lp_acc_len == 0) {
-        /* #48: nothing pending - give the accumulator back until the next message. */
-        free(ml->lp_acc);
-        ml->lp_acc = NULL;
-        ml->lp_acc_cap = 0;
-    }
-
-    free(frame_buf);
-    if (proto_err) return -1;   /* caller closes the connection and reconnects */
-    return 1;
+    /* Only traffic on stream 5 (what the server's Node.Online tracks) proves
+     * the long-poll is alive; PING ACKs etc. on stream 0 don't reset the
+     * caller's watchdog. */
+    return h2.stream5_heard ? 1 : 0;
 }
 
 /* ============================================================================
@@ -4198,31 +3184,26 @@ void ml_coord_task(void *arg) {
     ml_noise_state_t noise = {0};
 
     /* Wait for WiFi/cellular OR shutdown */
-    ESP_LOGI(TAG, "Waiting for WiFi...");
+    ESP_LOGI(TAG, "Waiting for the network...");
     {
         EventBits_t wb = xEventGroupWaitBits(ml->events,
                              ML_EVT_WIFI_CONNECTED | ML_EVT_SHUTDOWN_REQUEST,
                              pdFALSE, pdFALSE, portMAX_DELAY);
         if (wb & ML_EVT_SHUTDOWN_REQUEST) {
             ESP_LOGI(TAG, "Shutdown requested before WiFi, exiting");
-            ml_task_exiting(ml);
-            vTaskDelete(NULL);
-            return;
+            ml_task_exit(ml, ML_TASK_BIT_COORD);
         }
     }
 
     /* esphome-tailcat: Tailcat alone has no control plane. ml_tailcat_coord_run keeps
-     * Tailcat's relay and STUN going and returns on shutdown. */
+     * Tailcat's relay and STUN going, and returns on shutdown. */
     if (!ml_tailnet_enabled(ml)) {
         ml_tailcat_coord_run(ml);
         ESP_LOGI(TAG, "Coord task exiting (Tailcat)");
-        ml_task_exiting(ml);
-        vTaskDelete(NULL);
-        return;
+        ml_task_exit(ml, ML_TASK_BIT_COORD);
     }
 
     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
-
         /* Check for commands (non-blocking) */
         if (xQueueReceive(ml->coord_cmd_queue, &cmd, 0) == pdTRUE) {
             switch (cmd) {
@@ -4233,7 +3214,7 @@ void ml_coord_task(void *arg) {
                 }
                 break;
             case ML_CMD_DISCONNECT:
-                ml_conn_close(ml);
+                coord_close_conn(ml);
                 state = COORD_IDLE;
                 ml->state = ML_STATE_IDLE;
                 break;
@@ -4255,7 +3236,6 @@ void ml_coord_task(void *arg) {
             break;
 
         case COORD_STUN_PROBE:
-            s_alloc_failed = false;   /* a new session: nothing left over from the last one */
             ESP_LOGI(TAG, "Running STUN probe...");
             /* Pre-resolve STUN servers (cached, only resolves once) */
             ml_stun_resolve_servers(ml);
@@ -4291,15 +3271,15 @@ void ml_coord_task(void *arg) {
                 break;
             }
             ml->h2_next_stream_id = 7;  /* Reset H2 stream counter for new connection */
-            ml->last_ep_update_hash = 0;   /* new map session: send the endpoints once regardless */
             state = COORD_NOISE_HANDSHAKE;
             break;
 
         case COORD_NOISE_HANDSHAKE:
-            ml->state = ML_STATE_REGISTERING;
+            /* Keep NEEDS_LOGIN visible while the Followup is repeated */
+            if (ml->state != ML_STATE_NEEDS_LOGIN) ml->state = ML_STATE_REGISTERING;
             if (do_noise_handshake(ml, &noise) < 0) {
                 ESP_LOGE(TAG, "Noise handshake failed");
-                ml_conn_close(ml);
+                coord_close_conn(ml);
                 state = COORD_RECONNECTING;
                 break;
             }
@@ -4313,7 +3293,7 @@ void ml_coord_task(void *arg) {
         case COORD_H2_PREFACE:
             if (do_h2_preface(ml, &noise) < 0) {
                 ESP_LOGE(TAG, "H2 preface failed");
-                ml_conn_close(ml);
+                coord_close_conn(ml);
                 state = COORD_RECONNECTING;
                 break;
             }
@@ -4322,114 +3302,114 @@ void ml_coord_task(void *arg) {
 
         case COORD_REGISTER:
             ESP_LOGI(TAG, "Registering...");
-            if (do_register(ml, &noise) < 0) {
-                ESP_LOGE(TAG, "Registration failed");
-                ml_conn_close(ml);
-                state = COORD_RECONNECTING;
-                break;
+            {
+                uint64_t reg_start_ms = ml_get_time_ms();
+                int reg_rc = do_register(ml, &noise);
+                if (reg_rc == ML_REG_NEEDS_LOGIN || reg_rc == ML_REG_PENDING) {
+                    /* Reconnect at once and send the Followup (register uses
+                     * stream 1 of a fresh connection). */
+                    if (reg_rc == ML_REG_NEEDS_LOGIN) {
+                        ESP_LOGW(TAG, "Login required: open the URL from "
+                                      "microlink_get_auth_url() to add this device");
+                        ESP_LOGD(TAG, "Login URL: %s", ml->auth_url);
+                        ml->state = ML_STATE_NEEDS_LOGIN;
+                        if (ml->state_cb) {
+                            ml->state_cb(ml, ML_STATE_NEEDS_LOGIN, ml->state_cb_data);
+                        }
+                    }
+                    /* Retry at once after a new URL or a Followup the server
+                     * held open (a real wait for the user). One it answered
+                     * straight away (e.g. waiting for device approval) backs
+                     * off like any other retry instead of looping every 1 s. */
+                    if (reg_rc == ML_REG_NEEDS_LOGIN ||
+                        ml_get_time_ms() - reg_start_ms >= 10000) {
+                        reconnect_attempts = 0;
+                    }
+                    coord_close_conn(ml);
+                    state = COORD_RECONNECTING;
+                    break;
+                }
+                if (reg_rc < 0) {
+                    ESP_LOGE(TAG, "Registration failed");
+                    if (reg_rc == ML_REG_AUTH_FAILED) {
+                        /* Not transient: retrying with the same key will keep
+                         * failing. Notify the host (its "re-login" prompt) and
+                         * jump to maximum backoff — the loop keeps running in
+                         * case the key is re-enabled server-side. */
+                        ml->state = ML_STATE_AUTH_FAILED;
+                        if (ml->state_cb) {
+                            ml->state_cb(ml, ML_STATE_AUTH_FAILED, ml->state_cb_data);
+                        }
+                        reconnect_attempts = 5;
+                    }
+                    coord_close_conn(ml);
+                    state = COORD_RECONNECTING;
+                    break;
+                }
             }
             state = COORD_FETCH_PEERS;
             break;
 
         case COORD_FETCH_PEERS:
             ESP_LOGI(TAG, "Fetching peers...");
-            {
-                bool lp_started = false;
-                int fp_rc;
-                ml->lp_full_map_owed = false;   /* per session: only the skip below sets it */
-                if (ml_small_ram() && ml->connected_at_ms != 0 && ml->vpn_ip != 0 && ml->peer_count > 0) {
-                    /* #90: a control-plane reconnect on a chip without PSRAM.
-                     * The first fetch of this run was taken with the heap
-                     * still free; now the WireGuard peers, the relay TLS
-                     * session and everything else are up, and the one
-                     * contiguous block the whole map needs is gone (measured
-                     * on an ESP32-C3, 9 peers: 31 KB map, 29 KB largest
-                     * block, and growing the buffer needs old + new at once).
-                     * Retrying never helps. The map of this run is still
-                     * held, so do not fetch it again: open the stream and
-                     * follow the updates, exactly as after the first fetch. */
-                    ESP_LOGI(TAG, "No PSRAM: keeping the tailnet map of this run, not fetching it again");
-                    ml->lp_full_map_owed = true;   /* the stream's first full map has to make up for it */
-                    fp_rc = 0;
-                } else {
-                    fp_rc = do_map_exchange(ml, &noise, true);
-                }
-                if (fp_rc < 0) {
-                    ESP_LOGW(TAG, "MapRequest failed, will retry");
-                    ml_conn_close(ml);
+            if (ml->config.streaming_map_fetch) {
+                /* headscale-based controllers such as ZTL do not respond to
+                 * Stream=false MapRequests (60s of zero bytes -> Empty
+                 * MapResponse -> reconnect loop). Like the official client,
+                 * start a single Stream=true / OmitPeers=false stream from
+                 * the beginning and take the full netmap (Peers + DERPMap)
+                 * from the first stream message. The DERP connect request is
+                 * issued after this point, once the DERPMap has been parsed
+                 * (in the reverse order we would try to connect to DERP
+                 * without a DERPMap and fail). */
+                if (do_start_long_poll(ml, &noise, false) < 0 ||
+                    do_read_initial_netmap(ml, &noise) < 0) {
+                    ESP_LOGW(TAG, "Streaming MapRequest failed, will retry");
+                    coord_close_conn(ml);
                     state = COORD_RECONNECTING;
                     break;
                 }
-
-                if (fp_rc == 1) {
-                    /* Empty fetch response (Headscale >= 0.26): the initial
-                     * netmap — Node, peers AND DERPMap — is only delivered
-                     * on the streaming long-poll.  Open the stream now and
-                     * consume the initial full map from it with the same
-                     * robust reader/parser the classic fetch uses. */
-                    ESP_LOGI(TAG, "Reading initial netmap from the long-poll stream");
-                    if (do_start_long_poll(ml, &noise) < 0) {
-                        ESP_LOGW(TAG, "Failed to start long-poll");
-                        ml_conn_close(ml);
-                        state = COORD_RECONNECTING;
-                        break;
-                    }
-                    lp_started = true;
-                    int sm_rc = do_map_exchange(ml, &noise, false);
-                    if (sm_rc == ML_NOISE_RECV_DESYNC) {
-                        ESP_LOGW(TAG, "Initial netmap could not be received, reconnecting");
-                        ml_conn_close(ml);
-                        state = COORD_RECONNECTING;
-                        break;
-                    }
-                    if (sm_rc < 0) {
-                        /* Not fatal: poll_map_update may still pick up
-                         * (small) updates from the stream. */
-                        ESP_LOGW(TAG, "No initial netmap on the long-poll stream yet");
-                        s_alloc_failed = false;   /* the session goes on: not an out-of-memory end */
-                    }
+            } else {
+                int fr = do_fetch_peers(ml, &noise);
+                if (fr == -2) {
+                    /* Headscale-style servers send no netmap for Stream=false.
+                     * Switch to the streaming initial fetch (as the official
+                     * client always does) and reconnect right away. */
+                    ESP_LOGW(TAG, "Control server sent no netmap for Stream=false; "
+                                  "switching to streaming map fetch");
+                    ml->config.streaming_map_fetch = true;
+                    coord_close_conn(ml);
+                    reconnect_attempts = 0;
+                    state = COORD_RECONNECTING;
+                    break;
                 }
-
-                /* Signal registration only now — the wg_mgr task wakes on
-                 * this bit and immediately snapshots ml->vpn_ip into the WG
-                 * netif address. On the streamed-netmap path (Headscale >=
-                 * 0.26) the VPN IP is only known after the stream read
-                 * above; signalling before it left the netif on the temp
-                 * 100.64.0.1 forever, and a netif whose address never
-                 * matches the real tailnet IP silently drops every inbound
-                 * packet (all TCP dead while DISCO keeps answering). */
-                xEventGroupSetBits(ml->events, ML_EVT_COORD_REGISTERED);
-
-                if (!ml->derp.connected) {
-                    /* Signal DERP I/O task to connect (connection now owned by I/O task) */
-                    xEventGroupSetBits(ml->events, ML_EVT_DERP_CONNECT_REQ);
-                    /* Wait for DERP to connect (up to 15s) before continuing.
-                     * Also wake on a stop request: once the DERP I/O task has
-                     * exited, ML_EVT_DERP_CONNECTED never comes, and this wait
-                     * is exactly as long as microlink_stop() is willing to
-                     * wait for us - a stop arriving here used to be reported
-                     * as "1 task(s) still running 15000 ms after the stop
-                     * request" (measured: the coord task signed off 100 ms
-                     * after the deadline). */
-                    /* Give the relay a moment, not 15 s: the long-poll and
-                     * "connected" do not depend on it (the I/O task keeps
-                     * connecting in the background, and the home region
-                     * reported to the control plane is decided before the
-                     * connect). Peers that need the relay reach us a second
-                     * later; a relay that is down no longer holds the whole
-                     * connect for 15 s (TimelyToga/microlink fork). */
-                    ESP_LOGI(TAG, "Waiting briefly for the DERP I/O task to connect...");
-                    EventBits_t derp_wb = xEventGroupWaitBits(ml->events,
-                                        ML_EVT_DERP_CONNECTED | ML_EVT_SHUTDOWN_REQUEST,
-                                        pdFALSE, pdFALSE, pdMS_TO_TICKS(500));
-                    if (derp_wb & ML_EVT_SHUTDOWN_REQUEST) {
-                        ESP_LOGI(TAG, "Stop requested while waiting for DERP - not continuing the connect");
-                        break;   /* leaves the state switch; the task loop sees the bit and exits */
-                    }
+                if (fr < 0) {
+                    ESP_LOGW(TAG, "MapRequest failed, will retry");
+                    coord_close_conn(ml);
+                    state = COORD_RECONNECTING;
+                    break;
                 }
+            }
 
-                /* Start streaming long-poll for incremental updates */
-                if (!lp_started && do_start_long_poll(ml, &noise) < 0) {
+            xEventGroupSetBits(ml->events, ML_EVT_COORD_REGISTERED);
+
+            /* Signal DERP I/O task to connect (connection now owned by I/O task) */
+            if (!ml->derp.connected) {
+                xEventGroupSetBits(ml->events, ML_EVT_DERP_CONNECT_REQ);
+                /* Wait for DERP to connect (up to 15s) before continuing */
+                ESP_LOGI(TAG, "Waiting for DERP I/O task to connect...");
+                xEventGroupWaitBits(ml->events,
+                                    ML_EVT_DERP_CONNECTED | ML_EVT_SHUTDOWN_REQUEST,
+                                    pdFALSE, pdFALSE, pdMS_TO_TICKS(15000));
+            }
+
+            /* Start streaming long-poll for incremental updates.
+             * With streaming_map_fetch, the long-poll on stream 5 was
+             * already started for the initial fetch, so do not start it a
+             * second time (reusing the same stream ID would violate the H2
+             * protocol). */
+            if (!ml->config.streaming_map_fetch) {
+                if (do_start_long_poll(ml, &noise, true) < 0) {
                     ESP_LOGW(TAG, "Failed to start long-poll (non-fatal)");
                 }
             }
@@ -4455,14 +3435,10 @@ void ml_coord_task(void *arg) {
 
             state = COORD_LONG_POLL;
             ml->state = ML_STATE_CONNECTED;
-            ml->connected_at_ms = ml_get_time_ms();
+            ml->ctrl_was_connected = true;   /* esphome-tailcat */
             reconnect_attempts = 0;
-            last_activity_ms = ml->connected_at_ms;
-            /* Seed the server-RX freshness clocks at (re)connect; from here
-             * they only advance on genuine inbound frames (see
-             * poll_map_update). */
-            ml->ctrl_last_rx_ms = ml->connected_at_ms;
-            ml->ctrl_stream_rx_ms = ml->connected_at_ms;
+            ml_ota_confirm();
+            last_activity_ms = ml_get_time_ms();
 
             /* Notify app */
             if (ml->state_cb) {
@@ -4477,24 +3453,6 @@ void ml_coord_task(void *arg) {
                 /* Check control plane watchdog (120s) */
                 if (now - last_activity_ms > ml->t_ctrl_watchdog_ms) {
                     ESP_LOGW(TAG, "Control plane watchdog timeout");
-                    state = COORD_RECONNECTING;
-                    break;
-                }
-
-                /* Stream-liveness watchdog (#32). The transport can look
-                 * perfectly healthy — the server's HTTP/2 front end keeps
-                 * ACKing our 5 s PINGs, resetting last_activity_ms — while
-                 * the server-side mapSession is silently gone: the admin
-                 * console shows the node offline, netmap updates stop, new
-                 * peers can't reach us, and existing tunnels keep working
-                 * so nothing else notices. The mapSession itself sends a
-                 * KeepAlive MapResponse roughly every minute, so prolonged
-                 * stream-5 silence means the session is dead regardless of
-                 * transport health — reconnect (full re-register, ~40 s). */
-                if (now - ml->ctrl_stream_rx_ms > ML_CTRL_STREAM_STALE_MS) {
-                    ESP_LOGW(TAG, "Control-plane map stream silent for %lu s — "
-                                  "mapSession presumed dead, reconnecting",
-                             (unsigned long)((now - ml->ctrl_stream_rx_ms) / 1000));
                     state = COORD_RECONNECTING;
                     break;
                 }
@@ -4557,7 +3515,7 @@ void ml_coord_task(void *arg) {
                                 ml->stun_public_port = port6;
                             }
                             ml->stun_retry_count = 0;  /* Got a result, stop retrying */
-                            ESP_LOGI(TAG, "STUN IPv6 result obtained, port %u", port6);
+                            ESP_LOGD(TAG, "STUN IPv6 result obtained, port %u", port6);
                             /* Trigger NAT type check if not done yet */
                             if (!ml->stun_nat_checked && ml->stun_fallback_ip) {
                                 ml_stun_send_probe_to(ml, ml->stun_fallback_ip,
@@ -4647,19 +3605,44 @@ void ml_coord_task(void *arg) {
                     last_derp_keepalive_ms = now;
                 }
 
-                /* Key expiry check (every 10 s) against the control plane's clock:
-                 * the expiry may pass while the stream is quiet. */
-                if (ml->key_expiry_epoch > 0 && !ml->key_expired) {
+                /* Key expiry check (every 60s) — re-register if expired */
+                if (ml->key_expiry_epoch > 0 || ml->key_expired) {
                     static uint64_t last_expiry_check_ms = 0;
-                    if (now - last_expiry_check_ms > 10000) {
+                    if (now - last_expiry_check_ms > 60000) {
                         last_expiry_check_ms = now;
-                        check_key_expired(ml, false);
+                        if (ml->key_expired) {
+                            /* With an auth key, register again with it. Without
+                             * one (interactive login), register without: the
+                             * server answers with a new login URL and the
+                             * device goes to NEEDS_LOGIN. */
+                            if (ml->config.auth_key && ml->config.auth_key[0]) {
+                                ESP_LOGW(TAG, "Key expired, re-registering with auth_key...");
+                            } else {
+                                ESP_LOGW(TAG, "Key expired, asking for a new login...");
+                            }
+                            state = COORD_RECONNECTING;
+                            break;
+                        }
+                        /* Warn 1 hour before expiry (rough uptime-based check) */
+                        /* Note: key_expiry_epoch is absolute Unix time, we compare with
+                         * approximate boot-relative time. For accurate check we'd need
+                         * SNTP, but this catches the Expired flag from the server. */
                     }
                 }
 
                 /* Send HTTP/2 PING every 5 seconds to keep control plane alive.
                  * The server has a ~20s idle timeout; PINGs maintain bidirectional
-                 * activity and are what actually keep us "online". (v1 reference) */
+                 * activity and are what actually keep us "online". (v1 reference)
+                 *
+                 * Deliberately does NOT touch last_activity_ms on send success -
+                 * see the watchdog comment below. A local send() succeeding only
+                 * means the data was handed to this device's own TCP stack, not
+                 * that the server ever received or answered it (a real, hardware-
+                 * found bug: a silently one-way-dead long-poll connection, e.g.
+                 * after a NAT rebind, let this branch "succeed" every 5s forever,
+                 * so the 120s watchdog below could never fire even though nothing
+                 * had actually come back from the server in hours - confirmed on
+                 * real hardware, see esp32/REMOTE_ACCESS.md's 2026-09-01 entry). */
                 static uint64_t last_h2_ping_ms = 0;
                 if (now - last_h2_ping_ms >= 5000) {
                     uint8_t ping_frame[17];
@@ -4675,7 +3658,15 @@ void ml_coord_task(void *arg) {
                     int ping_ret = noise_send(ml, &noise, ping_frame, sizeof(ping_frame));
                     if (ping_ret >= 0) {
                         last_h2_ping_ms = now;
-                        last_activity_ms = now;
+                        /* esphome-tailcat: netcheck override, after a DERPMap. The PING just
+                         * sent covers the sweep; a new home region goes out at once. */
+                        if (ml->netcheck_pending) {
+                            ml->netcheck_pending = false;
+                            if (ml_netcheck_apply(ml) && do_send_endpoint_update(ml, &noise) < 0) {
+                                ESP_LOGW(TAG, "Endpoint update with the new home region failed");
+                            }
+                            now = ml_get_time_ms();
+                        }
                     } else {
                         ESP_LOGW(TAG, "H2 PING send failed, reconnecting");
                         state = COORD_RECONNECTING;
@@ -4687,19 +3678,13 @@ void ml_coord_task(void *arg) {
                 int poll_ret = poll_map_update(ml, &noise);
                 if (poll_ret > 0) {
                     last_activity_ms = now;  /* Reset watchdog */
-                    /* Genuine server-originated frame — unlike last_activity_ms
-                     * this is NOT touched by our own PING send, so coord_age
-                     * (now - ctrl_last_rx_ms) climbs the moment the control
-                     * plane goes silent even while the socket still accepts
-                     * writes. That climb is the wedge fingerprint. */
-                    ml->ctrl_last_rx_ms = now;
                 } else if (poll_ret < 0) {
                     ESP_LOGW(TAG, "Long-poll connection lost");
                     state = COORD_RECONNECTING;
                     break;
                 }
 
-                vTaskDelay(pdMS_TO_TICKS(50));
+                /* No extra sleep: poll_map_update() already blocked in select() */
             }
             break;
 
@@ -4711,23 +3696,32 @@ void ml_coord_task(void *arg) {
                 ESP_LOGI(TAG, "Reconnecting in %lu ms (attempt %d)",
                          (unsigned long)backoff_ms, reconnect_attempts + 1);
 
-                /* #90: a session that ended because a receive buffer could not
-                 * be allocated ends the same way on the next try - the heap
-                 * does not get less fragmented by waiting. Count such sessions
-                 * in a row (the fetch and the stream alike; reaching CONNECTED
-                 * in between does not clear it, a session that ends for any
-                 * other reason does) so the owner can restart the whole stack,
-                 * which fetches the map with a free heap as boot does. Only on
-                 * an instance that has been connected: a board that can never
-                 * fit the map must not be restarted in a loop. */
-                if (s_alloc_failed && ml->connected_at_ms != 0) {
+                /* esphome-tailcat: count sessions in a row that ended for lack of memory
+                 * for the map (once per session: this state repeats each backoff cycle). A
+                 * board that never fitted the map is not counted, so it is not restarted
+                 * in a loop. */
+                if (ml->ctrl_alloc_failed && ml->ctrl_was_connected) {
                     if (ml->ctrl_nomem_streak < 255) ml->ctrl_nomem_streak++;
                 } else {
-                    ml->ctrl_nomem_streak = 0;
+                    ml->ctrl_nomem_streak = 0;   /* this attempt ended for another reason */
                 }
-                s_alloc_failed = false;
+                ml->ctrl_alloc_failed = false;
 
-                ml->state = ML_STATE_RECONNECTING;
+                /* Notify the host like CONNECTED and AUTH_FAILED do, so a
+                 * status display does not keep showing "connected" through an
+                 * outage. The loop re-enters this state on every backoff
+                 * cycle, so fire only on the transition — and never downgrade
+                 * AUTH_FAILED, which requires human action: overwriting it
+                 * with RECONNECTING on each retry would clear the host's
+                 * re-login prompt. */
+                if (ml->state != ML_STATE_RECONNECTING &&
+                    ml->state != ML_STATE_AUTH_FAILED &&
+                    ml->state != ML_STATE_NEEDS_LOGIN) {
+                    ml->state = ML_STATE_RECONNECTING;
+                    if (ml->state_cb) {
+                        ml->state_cb(ml, ML_STATE_RECONNECTING, ml->state_cb_data);
+                    }
+                }
 
                 /* Wait on command queue with backoff timeout (interruptible!) */
                 ml_coord_cmd_t wake_cmd;
@@ -4742,7 +3736,7 @@ void ml_coord_task(void *arg) {
                 reconnect_attempts++;
 
                 /* Close old connection */
-                ml_conn_close(ml);
+                coord_close_conn(ml);
 
                 /* Reset Noise state for fresh handshake */
                 memset(&noise, 0, sizeof(noise));
@@ -4754,10 +3748,15 @@ void ml_coord_task(void *arg) {
     }
 
     /* Cleanup */
-    ml_conn_close(ml);
+    coord_close_conn(ml);
     memset(&noise, 0, sizeof(noise));
+    /* Free this instance's long-poll buffers and handshake leftovers, or
+     * they stay allocated after stop/destroy. */
+    lp_reset(ml);
+    free(ml->coord_st.extra_data);
+    ml->coord_st.extra_data = NULL;
+    ml->coord_st.extra_data_len = 0;
 
     ESP_LOGI(TAG, "Coord task exiting");
-    ml_task_exiting(ml);
-    vTaskDelete(NULL);
+    ml_task_exit(ml, ML_TASK_BIT_COORD);
 }

@@ -5,20 +5,20 @@
 components/tailscale/__init__.py  4
 components/tailscale/binary_sensor.py  1
 components/tailscale/button.py  3
-components/tailscale/tailscale.cpp  9
+components/tailscale/tailscale.cpp  10
 components/tailscale/tailscale.h  8
 components/tailscale/text_sensor.py  1
-microlink/components/microlink/components/wireguard_lwip/src/wireguard.c  2
-microlink/components/microlink/components/wireguard_lwip/src/wireguard.h  5
-microlink/components/microlink/components/wireguard_lwip/src/wireguardif.c  12
+microlink/components/microlink/components/wireguard_lwip/src/wireguard.c  4
+microlink/components/microlink/components/wireguard_lwip/src/wireguard.h  6
+microlink/components/microlink/components/wireguard_lwip/src/wireguardif.c  7
 microlink/components/microlink/components/wireguard_lwip/src/wireguardif.h  3
-microlink/components/microlink/include/microlink.h  7
-microlink/components/microlink/include/microlink_internal.h  11
-microlink/components/microlink/src/microlink.c  7
-microlink/components/microlink/src/ml_coord.c  15
-microlink/components/microlink/src/ml_derp.c  20
-microlink/components/microlink/src/ml_netcheck.c  1
-microlink/components/microlink/src/ml_peer_nvs.c  1
-microlink/components/microlink/src/ml_stun.c  1
-microlink/components/microlink/src/ml_wg_mgr.c  30
-microlink/components/microlink/CMakeLists.txt  0  src/ml_tailcat.c src/ml_tailcat_wire.c src/ml_tailcat_region.c src/ml_filter.c src/ml_filter_glue.c esp_http_client
+microlink/components/microlink/include/microlink.h  10
+microlink/components/microlink/include/microlink_internal.h  16
+microlink/components/microlink/src/microlink.c  15
+microlink/components/microlink/src/ml_coord.c  29
+microlink/components/microlink/src/ml_derp.c  14
+microlink/components/microlink/src/ml_wg_mgr.c  37
+microlink/components/microlink/src/nacl_box.c  2
+microlink/components/microlink/src/ml_filter.c  9
+microlink/components/microlink/include/ml_filter.h  1
+microlink/components/microlink/CMakeLists.txt  2  src/ml_tailcat.c src/ml_tailcat_wire.c src/ml_tailcat_region.c src/ml_netcheck.c esp_http_client

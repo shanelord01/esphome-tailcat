@@ -68,11 +68,12 @@ static struct wireguard_peer *handshake(struct wireguard_device *ini, struct wir
 	 * identity of the initiator's peer entry. */
 	CHECK(wireguard_check_mac1(ini, ini_peer->identity, (const uint8_t *)&rsp, MAC1_RESP_LEN, rsp.mac1));
 	CHECK(wireguard_process_handshake_response(ini, ini_peer, &rsp));
-	CHECK(wireguard_start_session(ini_peer, true));
-	CHECK(wireguard_start_session(rp, false));
+	wireguard_start_session(ini_peer, true);
+	wireguard_start_session(rp, false);
 	/* Data both ways with the derived keys */
 	uint8_t pt[32] = "tailcat and tailscale, one port", ct[48], out[32];
-	wireguard_encrypt_packet(ct, pt, sizeof(pt), &ini_peer->curr_keypair);
+	wireguard_aead_encrypt(ct, pt, sizeof(pt), NULL, 0, ini_peer->curr_keypair.sending_counter,
+	                       ini_peer->curr_keypair.sending_key);
 	/* A responder keeps the new keys as 'next' until the first packet confirms them (5.4.5) */
 	struct wireguard_keypair *kp = rp->curr_keypair.valid ? &rp->curr_keypair : &rp->next_keypair;
 	CHECK(kp->valid);

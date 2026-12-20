@@ -6,6 +6,7 @@ from esphome.const import (
     STATE_CLASS_MEASUREMENT,
 )
 from esphome.components.esp32 import (
+    require_vfs_select,
     add_idf_component,
     add_idf_sdkconfig_option,
     include_builtin_idf_component,
@@ -123,6 +124,32 @@ def _validate_tailcat(config):
     return config
 
 
+def _validate_login_server(value):
+    """[https://|http://]host[:port], no path. No scheme means https."""
+    import re
+
+    value = cv.string(value).strip()
+    if not value:
+        return ""
+    m = re.fullmatch(r"(?:(https?)://)?([A-Za-z0-9.-]{1,63})(?::(\d{1,5}))?/?", value)
+    if not m:
+        raise cv.Invalid(
+            "login_server: give a host name, optionally with https:// or http:// and a port "
+            "(for example https://headscale.example.com)"
+        )
+    port = int(m.group(3)) if m.group(3) else 0
+    if port > 65535:
+        raise cv.Invalid("login_server: port out of range")
+    return value
+
+
+def _parse_login_server(value):
+    import re
+
+    m = re.fullmatch(r"(?:(https?)://)?([A-Za-z0-9.-]+)(?::(\d+))?/?", value)
+    return (m.group(1) or "https"), m.group(2), int(m.group(3) or 0)
+
+
 def _validate_derp_choice(config):
     if CONF_DERP_REGION in config and config[CONF_NETCHECK_OVERRIDE]:
         raise cv.Invalid(
@@ -139,7 +166,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_AUTH_KEY, default=""): cv.string,
             cv.Optional(CONF_HOSTNAME, default=""): cv.string,
             cv.Optional(CONF_MAX_PEERS, default=16): cv.int_range(min=1, max=64),
-            cv.Optional(CONF_LOGIN_SERVER, default=""): cv.string,
+            cv.Optional(CONF_LOGIN_SERVER, default=""): _validate_login_server,
             # esphome-tailcat: telemetry is removed. The option is still accepted, and ignored,
             # so existing configs keep validating.
             cv.Optional(CONF_DISABLE_TELEMETRY): cv.boolean,
@@ -197,7 +224,12 @@ async def to_code(config):
     cg.add(var.set_max_peers(config[CONF_MAX_PEERS]))
 
     if config[CONF_LOGIN_SERVER]:
+        scheme, host, port = _parse_login_server(config[CONF_LOGIN_SERVER])
         cg.add(var.set_login_server(config[CONF_LOGIN_SERVER]))
+        cg.add(var.set_login_host(host, port, scheme == "http"))
+        if scheme == "https":
+            # The ts2021 connection itself runs over TLS, checked against the CA bundle.
+            add_idf_sdkconfig_option("CONFIG_ML_CTRL_TLS", True)
 
     cg.add(var.set_netcheck_override(config[CONF_NETCHECK_OVERRIDE]))
     cg.add(var.set_derp_tls_verify(config[CONF_DERP_TLS_VERIFY]))
@@ -224,6 +256,9 @@ async def to_code(config):
         add_idf_sdkconfig_option("CONFIG_LWIP_HOOK_IP6_ROUTE_CUSTOM", True)
 
     cg.add(var.set_ipn_version(config[CONF_IPN_VERSION]))
+    # microlink wakes its DERP I/O tasks through an eventfd in select(), which needs VFS
+    # select support (ESPHome turns it off unless a component asks for it).
+    require_vfs_select()
     # The Tailcat region map fetch uses ESP-IDF's esp_http_client, which ESPHome
     # excludes by default to save compile time: re-enable it. (TLS uses the
     # mbedtls certificate bundle already enabled below.)
@@ -263,6 +298,12 @@ async def to_code(config):
     # esphome-tailcat: no CONFIG_LWIP_IP_FORWARD. This component never advertises routes, and with forwarding
     # on, lwIP sent any tunnel packet not addressed to the device out to the LAN.
     add_idf_sdkconfig_option("CONFIG_LWIP_IPV6", True)
+    # ESP-IDF 6 takes an interface's state pointer for its own record unless PPP or bridge
+    # support is built in, and microlink's WireGuard interface keeps its device there: the
+    # device panics in esp_netif_is_netif_up as the tunnel comes up. PPP support moves IDF's
+    # record into client data, which is empty on that interface. Remove once
+    # CamM2325/microlink issue 48 is fixed (docs/adr/0008).
+    add_idf_sdkconfig_option("CONFIG_LWIP_PPP_SUPPORT", True)
     add_idf_sdkconfig_option("CONFIG_LWIP_CHECK_THREAD_SAFETY", False)
     add_idf_sdkconfig_option("CONFIG_LWIP_MAX_SOCKETS", 24)
     add_idf_sdkconfig_option("CONFIG_MBEDTLS_CERTIFICATE_BUNDLE", True)

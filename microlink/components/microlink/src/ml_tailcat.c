@@ -27,7 +27,7 @@
  */
 #include "ml_tailcat.h"
 #include "ml_tailcat_wire.h"
-#include "ml_x25519.h"
+#include "x25519.h"   /* WireGuard's, as microlink.c */
 #include "wireguard.h"
 
 #include <stdio.h>
@@ -82,8 +82,8 @@ static void tc_load_identity(struct ml_tailcat *tc) {
     if (!saved) {
         ESP_LOGW(TAG, "Could not save the Tailcat keys: the address will change on reboot");
     }
-    ml_x25519_base(tc->wg_public, tc->wg_private, 1);
-    ml_x25519_base(tc->disco_public, tc->disco_private, 1);
+    x25519_base(tc->wg_public, tc->wg_private, 1);
+    x25519_base(tc->disco_public, tc->disco_private, 1);
     ml_tc_addr_for_key(tc->wg_public, tc->ip6);
 }
 
@@ -114,6 +114,7 @@ esp_err_t ml_tailcat_init(microlink_t *ml) {
     if (!tc) return ESP_ERR_NO_MEM;
     ml->tc = tc;   /* from here on ml_tailcat_deinit cleans up */
     tc->conn.sockfd = -1;
+    tc->wake_fd = -1;
 
     /* Own copy of the allow list: the caller's array need not outlive the call. */
     if (c->tailcat_allow_count > 0) {
@@ -134,7 +135,7 @@ esp_err_t ml_tailcat_init(microlink_t *ml) {
     tc->keys_lock = xSemaphoreCreateMutex();
     if (!tc->tx_queue || !tc->events || !tc->keys_lock) goto fail_mem;
     ml_relay_init(&tc->relay, ml, ML_RELAY_TAILCAT, &tc->conn, tc->tx_queue, tc->events,
-                  tc->wg_public, tc->wg_private);
+                  &tc->wake_fd, ML_TASK_BIT_TC_RELAY, tc->wg_public, tc->wg_private);
     tc->relay.tick = ml_tailcat_relay_tick;
 
     /* The relay region and the address (ml_tailcat_region.c). */
@@ -162,19 +163,18 @@ fail_mem:
 
 esp_err_t ml_tailcat_start(microlink_t *ml) {
     struct ml_tailcat *tc = ml->tc;
-    if (!tc || tc->started) return ESP_OK;
-    /* Same stack, priority and core as the tailnet relay's pair. */
-    if (xTaskCreatePinnedToCore(ml_relay_tx_task, "ml_tc_tx", ML_TASK_DERP_TX_STACK, &tc->relay,
-                                ML_TASK_DERP_TX_PRIO, &tc->tx_task, ML_TASK_DERP_TX_CORE) != pdPASS) {
+    if (!tc) return ESP_OK;
+    /* microlink_start refuses while any task of the last run is alive, so no relay task
+     * runs here. Stale connect/reconnect requests from that run go. */
+    xEventGroupClearBits(tc->events, 0x00FFFFFFu);
+    /* Same stack, priority and core as the tailnet relay's task. The bit goes up before
+     * the create, as in microlink_start. */
+    __atomic_fetch_or(&ml->tasks_alive, ML_TASK_BIT_TC_RELAY, __ATOMIC_RELEASE);
+    if (xTaskCreatePinnedToCore(ml_relay_io_task, "ml_tc_relay", ML_TASK_DERP_TX_STACK, &tc->relay,
+                                ML_TASK_DERP_TX_PRIO, NULL, ML_TASK_DERP_TX_CORE) != pdPASS) {
+        __atomic_fetch_and(&ml->tasks_alive, ~ML_TASK_BIT_TC_RELAY, __ATOMIC_RELEASE);
         return ESP_FAIL;
     }
-    __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
-    tc->started = true;   /* the writer is running: a second start must not make another */
-    if (xTaskCreatePinnedToCore(ml_relay_rx_task, "ml_tc_rx", ML_TASK_DERP_TX_STACK, &tc->relay,
-                                ML_TASK_DERP_TX_PRIO, &tc->rx_task, ML_TASK_DERP_TX_CORE) != pdPASS) {
-        return ESP_FAIL;   /* the writer exits on the shutdown bit like every other task */
-    }
-    __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
     /* With a region already known the relay can dial now; otherwise the map task asks once it
      * has picked one. */
     xSemaphoreTake(tc->lock, portMAX_DELAY);
@@ -184,18 +184,13 @@ esp_err_t ml_tailcat_start(microlink_t *ml) {
     return ESP_OK;
 }
 
-void ml_tailcat_stop(microlink_t *ml) {
-    /* As microlink_stop does for the tailnet relay: wake a task blocked on the socket. */
-    if (ml->tc && ml->tc->conn.sockfd >= 0) shutdown(ml->tc->conn.sockfd, SHUT_RDWR);
-}
-
 void ml_tailcat_deinit(microlink_t *ml) {
     if (!ml || !ml->tc) return;
     struct ml_tailcat *tc = ml->tc;
-    if (tc->events) {   /* the relay was set up; its tasks are gone (microlink_stop) */
+    if (tc->events) {   /* the relay was set up; its task is gone (microlink_stop) */
         ml_relay_disconnect(&tc->relay);
-        ml_relay_free_saved_session(&tc->relay);
     }
+    if (tc->wake_fd >= 0) close(tc->wake_fd);
     if (tc->tx_queue) vQueueDelete(tc->tx_queue);
     if (tc->lock) vSemaphoreDelete(tc->lock);
     if (tc->keys_lock) vSemaphoreDelete(tc->keys_lock);
@@ -347,9 +342,14 @@ struct netif *lwip_hook_ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
     struct netif *n = s_tc_netif;
     if (!n || !dest || !n->state) return NULL;
     const struct wireguard_device *dev = (const struct wireguard_device *)n->state;
+    /* A client's address is its IPv6 /128 allowed IP (ml_wg_mgr.c); only Tailcat peers. */
     for (int x = 0; x < WIREGUARD_MAX_PEERS; x++) {
         const struct wireguard_peer *p = &dev->peers[x];
-        if (p->valid && p->ip6_valid && ip6_addr_zoneless_eq(dest, &p->ip6)) return n;
+        if (!p->valid || p->identity != WIREGUARD_IDENTITY_SECOND) continue;
+        for (int j = 0; j < WIREGUARD_MAX_SRC_IPS; j++) {
+            const struct wireguard_allowed_ip *a = &p->allowed_source_ips[j];
+            if (a->valid && IP_IS_V6(&a->ip) && ip6_addr_zoneless_eq(dest, ip_2_ip6(&a->ip))) return n;
+        }
     }
     return NULL;
 }
@@ -465,6 +465,8 @@ void ml_tailcat_coord_run(microlink_t *ml) {
         ml_coord_cmd_t cmd;
         while (xQueueReceive(ml->coord_cmd_queue, &cmd, 0) == pdTRUE) {
             if (cmd == ML_CMD_FORCE_RECONNECT) {
+                /* microlink_rebind clears this; nothing else sets it again without a tailnet. */
+                xEventGroupSetBits(ml->events, ML_EVT_COORD_REGISTERED);
                 ml->stun_retry_count = 1;
                 tc_send_stun(ml);
                 tc->last_restun_ms = now;
@@ -485,7 +487,6 @@ void ml_tailcat_coord_run(microlink_t *ml) {
         if (tc->conn.connected != up) {
             up = tc->conn.connected;
             ml->state = up ? ML_STATE_CONNECTED : ML_STATE_CONNECTING;
-            if (up) ml->connected_at_ms = now;
             if (ml->state_cb) ml->state_cb(ml, ml->state, ml->state_cb_data);
         }
         xEventGroupWaitBits(ml->events, ML_EVT_SHUTDOWN_REQUEST, pdFALSE, pdFALSE, pdMS_TO_TICKS(200));
