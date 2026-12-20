@@ -40,7 +40,7 @@ jobs:
           tailscale_auth_key: "tskey-auth-dummy-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
           wifi_ssid: "DummySSID"
           wifi_password: "DummyPassword"
-          api_encryption_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          api_encryption_key: "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
           ota_password: "DummyPassword"
           web_password: "DummyPassword"
           tailcat_client_key: "nodekey:0000000000000000000000000000000000000000000000000000000000000001"
@@ -116,7 +116,7 @@ jobs:
           tailscale_auth_key: "tskey-auth-dummy-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
           wifi_ssid: "DummySSID"
           wifi_password: "DummyPassword"
-          api_encryption_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          api_encryption_key: "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
           ota_password: "DummyPassword"
           web_password: "DummyPassword"
           EOF
