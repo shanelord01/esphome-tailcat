@@ -1,0 +1,42 @@
+name: Tailcat checks
+
+# esphome-tailcat's own checks: every hook in an upstream file is still there (docs/adr/0002),
+# and the host tests pass.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Hooks in upstream files
+        run: python3 tools/check_hooks.py
+
+      - name: Host test, address and meow
+        working-directory: microlink/components/microlink
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude \
+             test/tailcat_wire_test.c src/ml_tailcat_wire.c -o /tmp/tailcat_wire_test
+          /tmp/tailcat_wire_test
+
+      - name: Host test, second WireGuard identity
+        # x25519.c's mul() reads only nb limbs of its third argument, which GCC can't see.
+        working-directory: microlink/components/microlink
+        run: |
+          W=components/wireguard_lwip/src
+          cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -Wno-stringop-overread \
+             -Wno-unterminated-string-initialization -Itest/wg_stubs -I$W test/wg_identity_test.c \
+             $W/wireguard.c $W/crypto.c $W/crypto/refc/{blake2s,chacha20,chacha20poly1305,poly1305-donna,x25519}.c \
+             -o /tmp/wg_identity_test
+          /tmp/wg_identity_test
