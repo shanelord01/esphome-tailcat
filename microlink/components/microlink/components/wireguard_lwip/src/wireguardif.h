@@ -169,6 +169,10 @@ err_t wireguardif_peer_is_up(struct netif *netif, u8_t peer_index, ip_addr_t *cu
 // that has no direct IP endpoint (ip is 0.0.0.0 or port is 0)
 // fn: callback function, ctx: user context passed to callback
 void wireguardif_set_derp_output(struct netif *netif, wireguard_derp_output_fn fn, void *ctx);
+// esphome-tailcat: filter inbound IPv4 from, and note outbound IPv4 to, peers of the device
+// identity (the tailnet). Set once after init, before peers are added.
+void wireguardif_set_ip4_filter(struct netif *netif, wireguard_ip4_in_filter_fn in,
+                                wireguard_ip4_out_note_fn out, void *ctx);
 
 // esphome-tailcat: give the device a second static key (identity 1), so peers of a second
 // network use their own key on the same interface and UDP socket. A handshake goes to the

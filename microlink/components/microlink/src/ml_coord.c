@@ -34,12 +34,41 @@
 #include "lwip/netdb.h"
 #include "lwip/netif.h"
 #include "mbedtls/base64.h"
+#include "mbedtls/platform_util.h"
 #include "esp_tls.h"
 #include "esp_crt_bundle.h"
 #include <string.h>
 #include <errno.h>
 
 static const char *TAG = "ml_coord";
+
+/* esphome-tailcat fix: cJSON parses nested arrays and objects by recursion, up to 1000 deep
+ * by default. Control messages come from the network and this task's stack is 12 KB, so a
+ * deeply nested message rebooted the device. Real messages nest under 10 deep. */
+#define ML_JSON_MAX_DEPTH 32
+
+static cJSON *json_parse_bounded(const char *text) {
+    if (!text) return NULL;
+    int depth = 0;
+    bool in_str = false, esc = false;
+    for (const char *c = text; *c; c++) {
+        if (in_str) {
+            if (esc) esc = false;
+            else if (*c == '\\') esc = true;
+            else if (*c == '"') in_str = false;
+        } else if (*c == '"') {
+            in_str = true;
+        } else if (*c == '{' || *c == '[') {
+            if (++depth > ML_JSON_MAX_DEPTH) {
+                ESP_LOGW(TAG, "JSON nested more than %d deep, dropped", ML_JSON_MAX_DEPTH);
+                return NULL;
+            }
+        } else if (*c == '}' || *c == ']') {
+            if (depth > 0) depth--;
+        }
+    }
+    return cJSON_Parse(text);
+}
 
 /* A failed control-plane buffer allocation used to be silent: ml_psram_malloc()
  * returns NULL, the caller returns -1 and the state machine only logs
@@ -225,8 +254,11 @@ static int hex_to_bytes(const char *hex, uint8_t *bytes, size_t length) {
  * ========================================================================== */
 
 /* Parse "[http[s]://]host[:port]" into bare host and decimal port string.
- * Default port is "80" for http:// / bare hosts and "443" for https://.
- * If use_tls_out is non-NULL it is set to true iff the scheme is https://.
+ * esphome-tailcat: a bare host is https, like https:// (was plain http). Over plain http the
+ * control server's Noise key is fetched unauthenticated, so anyone on the path could stand in
+ * for the server and receive the auth key. http:// still works, with a warning.
+ * Default port is "80" for http:// and "443" for https:// and bare hosts.
+ * If use_tls_out is non-NULL it is set to false for http:// and true otherwise.
  * Returns 0 on success, -1 on error. */
 static int parse_host_port(const char *in,
                            char *host_out, size_t host_sz,
@@ -239,16 +271,21 @@ static int parse_host_port(const char *in,
     if (use_tls_out) *use_tls_out = false;
 
     const char *p = in;
-    const char *default_port = "80";
+    const char *default_port = "443";
+    if (use_tls_out) *use_tls_out = true;
 
     /* Strip scheme */
     if (strncasecmp(p, "http://", 7) == 0) {
         p += 7;
+        default_port = "80";
+        if (use_tls_out) *use_tls_out = false;
+        static bool warned;   /* once per boot: this runs on every connect attempt */
+        if (!warned) ESP_LOGW(TAG, "login_server '%s' is plain http: the control server's key is not "
+                      "authenticated, and anyone on the network path can take the auth key. "
+                      "Use https://.", in);
+        warned = true;
     } else if (strncasecmp(p, "https://", 8) == 0) {
-        if (use_tls_out) *use_tls_out = true;
         p += 8;
-        /* Default port for https is 443; explicit ":port" in the URL overrides. */
-        default_port = "443";
     }
 
     /* Find ':' for port separator, stop at '/' (path) or end */
@@ -340,7 +377,7 @@ static int parse_pubkey_response(const char *resp, uint8_t pubkey_out[32]) {
     }
 
     /* Parse JSON: {"legacyPublicKey":"mkey:...","publicKey":"mkey:<64 hex>"} */
-    cJSON *root = cJSON_Parse(body);
+    cJSON *root = json_parse_bounded(body);
     if (!root) {
         ESP_LOGE(TAG, "fetch_server_pubkey: JSON parse failed; body='%s'", body);
         return -1;
@@ -1086,7 +1123,8 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
     int body_buf_len = 0;
 
     if (body_len > 0) {
-        body_buf = ml_psram_malloc(body_len);
+        /* esphome-tailcat fix: at least 3 bytes, the frame header read below fills it to 3. */
+        body_buf = ml_psram_malloc(body_len < 3 ? 3 : body_len);
         if (body_buf) {
             memcpy(body_buf, body_start, body_len);
             body_buf_len = body_len;
@@ -1321,7 +1359,7 @@ static void process_proactive_frames(microlink_t *ml, ml_noise_state_t *noise) {
 
         if (json_start) {
             ESP_LOGI(TAG, "EarlyNoise JSON: %.80s", json_start);
-            cJSON *early_json = cJSON_Parse(json_start);
+            cJSON *early_json = json_parse_bounded(json_start);
             if (early_json) {
                 cJSON *challenge = cJSON_GetObjectItem(early_json, "nodeKeyChallenge");
                 if (challenge && cJSON_IsString(challenge)) {
@@ -1517,11 +1555,14 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     if (!json_str) return -1;
 
     size_t json_len = strlen(json_str);
+    /* esphome-tailcat: the request text carries the auth key, so the two largest copies (this
+     * text and the H2 frame) are wiped before free. cJSON frees its own copy unwiped, and
+     * ml->config.auth_key stays in RAM: this only shortens what lingers in the heap. */
     ESP_LOGI(TAG, "RegisterRequest: %d bytes", (int)json_len);
 
     /* Build HTTP/2 HEADERS + DATA frames */
     uint8_t *h2_buf = ml_psram_malloc(json_len + 512);
-    if (!h2_buf) { free(json_str); return -1; }
+    if (!h2_buf) { mbedtls_platform_zeroize(json_str, json_len); free(json_str); return -1; }
 
     int h2_pos = 0;
 
@@ -1530,23 +1571,23 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
                                               "POST", "/machine/register",
                                               CTRL_HOST_HDR(ml), "application/json",
                                               1, false);
-    if (hdr_len < 0) { free(json_str); free(h2_buf); return -1; }
+    if (hdr_len < 0) { mbedtls_platform_zeroize(json_str, json_len); free(json_str); mbedtls_platform_zeroize(h2_buf, json_len + 512); free(h2_buf); return -1; }
     h2_pos += hdr_len;
 
     /* DATA frame (JSON body, END_STREAM) */
     int data_len = ml_h2_build_data_frame(h2_buf + h2_pos, json_len + 512 - h2_pos,
                                             (uint8_t *)json_str, json_len,
                                             1, true);
-    free(json_str);
-    if (data_len < 0) { free(h2_buf); return -1; }
+    mbedtls_platform_zeroize(json_str, json_len); free(json_str);
+    if (data_len < 0) { mbedtls_platform_zeroize(h2_buf, json_len + 512); free(h2_buf); return -1; }
     h2_pos += data_len;
 
     /* Encrypt and send as one Noise frame */
     if (noise_send(ml, noise, h2_buf, h2_pos) < 0) {
-        free(h2_buf);
+        mbedtls_platform_zeroize(h2_buf, json_len + 512); free(h2_buf);
         return -1;
     }
-    free(h2_buf);
+    mbedtls_platform_zeroize(h2_buf, json_len + 512); free(h2_buf);
 
     int64_t t_reg_sent = esp_timer_get_time();
     ESP_LOGI(TAG, "RegisterRequest sent (%d H2 bytes) [TIMING] send: %lld ms",
@@ -1693,7 +1734,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     char saved = parse_start[parse_len];
     parse_start[parse_len] = '\0';
 
-    cJSON *resp_json = cJSON_Parse(parse_start);
+    cJSON *resp_json = json_parse_bounded(parse_start);
     if (!resp_json) {
         ESP_LOGW(TAG, "Failed to parse RegisterResponse JSON (len=%d)", (int)parse_len);
         ESP_LOGW(TAG, "First 100 chars: %.100s", parse_start);
@@ -2571,8 +2612,9 @@ static bool parse_derp_map_from_response(microlink_t *ml, cJSON *map_json) {
  *   - a small root holding only the members they read directly,
  *   - the peer list one peer at a time,
  *   - the DERPMap one region at a time.
- * Members nobody reads (DNSConfig, PacketFilters, UserProfiles, ...) are never
- * parsed. The approach is from gbertsch's reference patch in #48.
+ * Members nobody reads (DNSConfig, UserProfiles, ...) are never parsed.
+ * PacketFilter(s) are parsed on their own (map_apply_filter). The approach is
+ * from gbertsch's reference patch in #48.
  * ========================================================================== */
 
 /* The message currently being applied; NULL outside small-RAM mode. Coord task only. */
@@ -2584,7 +2626,7 @@ static cJSON *map_parse_slice(ml_json_slice v) {
     char *end = (char *)v.end;
     char saved = *end;
     *end = '\0';
-    cJSON *item = cJSON_Parse(v.begin);
+    cJSON *item = json_parse_bounded(v.begin);
     *end = saved;
     return item;
 }
@@ -2622,6 +2664,65 @@ static cJSON *map_parse_small_root(char *json, size_t len) {
         }
     }
     return root;
+}
+
+/* esphome-tailcat: the tailnet's ACLs from one MapResponse. In small-RAM mode they are parsed
+ * from the text on their own, so a large policy that does not fit costs the filter (it then
+ * allows nothing new) and not the rest of the netmap. */
+static bool s_filter_new_session;   /* set when a map request or long poll starts; coord task */
+static bool s_filter_lost;          /* a filter could not be read: restart the map session */
+static uint8_t s_filter_lost_streak; /* such restarts in a row; capped, so no reconnect loop */
+
+/* A filter was read and applied: the loss, if any, is over. */
+static void filter_ok(void) {
+    s_filter_lost = false;
+    s_filter_lost_streak = 0;
+}
+
+/* A filter was sent but could not be used: allow nothing new until it is sent again. */
+static void filter_lost(void) {
+    s_filter_new_session = false;
+    s_filter_lost = true;
+    ml_filter_deny_all();
+}
+
+static void map_apply_filter(cJSON *root) {
+    bool new_session = s_filter_new_session;
+    if (!s_map_text) {
+        /* null, like absent, means unchanged */
+        const cJSON *pf = cJSON_GetObjectItem(root, "PacketFilter");
+        const cJSON *pfs = cJSON_GetObjectItem(root, "PacketFilters");
+        if ((pf && !cJSON_IsNull(pf) && !cJSON_IsArray(pf)) ||
+            (pfs && !cJSON_IsNull(pfs) && !cJSON_IsObject(pfs))) {
+            filter_lost();   /* a wrong type: not a filter this device can follow */
+            return;
+        }
+        if (!cJSON_IsArray(pf)) pf = NULL;
+        if (!cJSON_IsObject(pfs)) pfs = NULL;
+        if (!pf && !pfs) return;
+        s_filter_new_session = false;
+        ml_filter_apply(pf, pfs, new_session);
+        filter_ok();
+        return;
+    }
+    ml_json_slice v_pf, v_pfs;
+    map_find_member(s_map_text, s_map_text_len, "PacketFilter", &v_pf);
+    map_find_member(s_map_text, s_map_text_len, "PacketFilters", &v_pfs);
+    if (!v_pf.begin && !v_pfs.begin) return;
+    cJSON *pf = v_pf.begin ? map_parse_slice(v_pf) : NULL;
+    cJSON *pfs = v_pfs.begin ? map_parse_slice(v_pfs) : NULL;
+    if ((v_pf.begin && !pf) || (v_pfs.begin && !pfs) ||
+        (pf && !cJSON_IsNull(pf) && !cJSON_IsArray(pf)) ||
+        (pfs && !cJSON_IsNull(pfs) && !cJSON_IsObject(pfs))) {
+        filter_lost();
+    } else if (cJSON_IsArray(pf) || cJSON_IsObject(pfs)) {   /* null means unchanged */
+        s_filter_new_session = false;
+        ml_filter_apply(cJSON_IsArray(pf) ? pf : NULL, cJSON_IsObject(pfs) ? pfs : NULL,
+                        new_session);
+        filter_ok();
+    }
+    cJSON_Delete(pf);
+    cJSON_Delete(pfs);
 }
 
 /* The peer list of the current message, one peer at a time. Each peer goes
@@ -2770,6 +2871,7 @@ static bool map_sliced_derp(microlink_t *ml) {
  * -1 = error. */
 static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_request) {
     int64_t t_map_start = esp_timer_get_time();
+    s_filter_new_session = true;   /* esphome-tailcat: a new map session */
 
     if (send_request) {
     /* Build MapRequest JSON */
@@ -3156,7 +3258,7 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
         map_json = map_parse_small_root(parse_start, parse_len);
         if (map_json) { s_map_text = parse_start; s_map_text_len = parse_len; }
     } else {
-        map_json = cJSON_Parse(parse_start);
+        map_json = json_parse_bounded(parse_start);
     }
     parse_start[parse_len] = saved;
 
@@ -3256,6 +3358,8 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
         }
     }
 
+    map_apply_filter(map_json);   /* esphome-tailcat: the tailnet's ACLs */
+
     /* Parse peers */
     map_sliced_peers(ml);            /* small-RAM mode only (#48); no-op otherwise */
     parse_peers_from_map_response(ml, map_json);
@@ -3285,6 +3389,7 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
 
 /* Send MapRequest with Stream=true to start long-poll on H2 stream 5 */
 static int do_start_long_poll(microlink_t *ml, ml_noise_state_t *noise) {
+    s_filter_new_session = true;   /* esphome-tailcat: a new map session */
     cJSON *root = cJSON_CreateObject();
     if (!root) return -1;
 
@@ -3472,6 +3577,14 @@ static bool iso8601_to_epoch(const char *str, int64_t *out) {
     int yr, mo, dy, hr, mn, sc;
     if (!str || sscanf(str, "%d-%d-%dT%d:%d:%d", &yr, &mo, &dy, &hr, &mn, &sc) < 6)
         return false;
+    /* esphome-tailcat fix: the date comes from the control server. The year loop below ran
+     * once per year up to 2^31, and hr * 3600 could overflow, so out-of-range fields are
+     * refused. A year before 1970 is Go's zero time ("0001-01-01", no key expiry): epoch 0,
+     * as before. */
+    if (yr < 1970) { *out = 0; return true; }
+    if (yr > 9999 || mo < 1 || mo > 12 || dy < 1 || dy > 31 ||
+        hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 60)
+        return false;
     int64_t days = 0;
     for (int y = 1970; y < yr; y++)
         days += (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 366 : 365;
@@ -3481,7 +3594,7 @@ static bool iso8601_to_epoch(const char *str, int64_t *out) {
         if (m == 2 && (yr % 4 == 0 && (yr % 100 != 0 || yr % 400 == 0))) days++;
     }
     days += dy - 1;
-    *out = days * 86400 + hr * 3600 + mn * 60 + sc;
+    *out = days * 86400 + (int64_t)hr * 3600 + mn * 60 + sc;
     return true;
 }
 
@@ -3543,6 +3656,7 @@ static void apply_long_poll_map(microlink_t *ml, cJSON *update_json) {
     /* Update VPN IP if present */
     cJSON *node = cJSON_GetObjectItem(update_json, "Node");
     self_node_expiry(ml, update_json, node);
+    map_apply_filter(update_json);   /* esphome-tailcat: the tailnet's ACLs */
     if (node) {
         cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
         if (addresses && cJSON_GetArraySize(addresses) > 0) {
@@ -4003,7 +4117,7 @@ static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
                 update_json = map_parse_small_root(ps, size);   /* #48 */
                 if (update_json) { s_map_text = ps; s_map_text_len = size; }
             } else {
-                update_json = cJSON_Parse(ps);
+                update_json = json_parse_bounded(ps);
             }
             ps[size] = saved;
             if (update_json) {
@@ -4030,6 +4144,23 @@ static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
                 if (ml->netinfo_dirty) do_send_endpoint_update(ml, noise);
             } else {
                 ESP_LOGW(TAG, "long-poll: %lu-byte message failed to parse", (unsigned long)size);
+                /* esphome-tailcat: it may have narrowed the ACLs. Allow nothing new, and
+                 * start a new map session, whose first map resends the whole filter. */
+                if (memmem(ps, size, "\"PacketFilter", 13)) filter_lost();
+            }
+            if (s_filter_lost && !proto_err) {   /* once per connection */
+                s_filter_lost = false;
+                /* Two tries; a policy that never fits this board would otherwise reconnect
+                 * for ever. After that the device stays up and allows nothing new. */
+                if (s_filter_lost_streak < 2) {
+                    s_filter_lost_streak++;
+                    ESP_LOGW(TAG, "long-poll: packet filter lost, reconnecting to fetch it again");
+                    proto_err = true;
+                } else if (s_filter_lost_streak == 2) {
+                    s_filter_lost_streak++;
+                    ESP_LOGE(TAG, "Packet filter still unreadable (too large for this board?): "
+                                  "no new connections from tailnet peers until it changes");
+                }
             }
             consumed += 4 + size;
         }

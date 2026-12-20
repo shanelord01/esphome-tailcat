@@ -21,6 +21,8 @@ set(SRCS
     "src/ml_tailcat.c"
     "src/ml_tailcat_wire.c"
     "src/ml_tailcat_region.c"
+    "src/ml_filter.c"
+    "src/ml_filter_glue.c"
 )
 
 set(REQUIRES

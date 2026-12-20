@@ -187,8 +187,15 @@ esp_err_t ml_peer_nvs_save(const ml_peer_t *peer) {
     }
 
     if (slot >= 0) {
-        /* Update existing entry */
+        /* esphome-tailcat fix: an unchanged peer only moves up the LRU order in RAM. Its
+         * table is not written: every netmap re-adds every peer, and each write rewrote and
+         * committed the whole table (up to ~7.5 KB) in the NVS partition that also holds
+         * the keys. The new LRU order goes out with the next real change. */
+        entry.lru_counter = s_table->entries[slot].lru_counter;
+        bool same = memcmp(&s_table->entries[slot], &entry, sizeof(entry)) == 0;
+        entry.lru_counter = s_table->lru_clock;
         s_table->entries[slot] = entry;
+        if (same) return ESP_OK;
     } else if (s_table->count < ML_NVS_MAX_PEERS) {
         /* Append new entry */
         slot = s_table->count;

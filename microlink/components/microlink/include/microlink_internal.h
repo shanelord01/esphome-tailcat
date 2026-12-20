@@ -857,6 +857,15 @@ void ml_tailcat_stop(microlink_t *ml);               /* microlink_stop: wake its
 void ml_tailcat_deinit(microlink_t *ml);             /* microlink_destroy */
 bool ml_tailnet_enabled(const microlink_t *ml);      /* false only for Tailcat alone */
 void ml_tailcat_coord_run(microlink_t *ml);          /* coord task body without a tailnet */
+/* esphome-tailcat: the tailnet packet filter (include/ml_filter.h, src/ml_filter_glue.c). */
+struct cJSON;
+void ml_filter_init(void);                           /* once, before any task starts */
+/* coord: a MapResponse's PacketFilter and PacketFilters (NULL = absent); new_session = the
+ * first message of a map request or long poll. */
+void ml_filter_apply(const struct cJSON *base, const struct cJSON *sets, bool new_session);
+void ml_filter_deny_all(void);                       /* coord: the filter could not be read */
+void ml_filter_attach(void *wg_netif);               /* wg_mgr: hook it into the WireGuard netif */
+
 void ml_tailcat_rebind(microlink_t *ml);             /* network changed: redial its relay */
 void ml_tailcat_keys_lock(microlink_t *ml);          /* peer key/kind/active (no-op if off) */
 void ml_tailcat_keys_unlock(microlink_t *ml);

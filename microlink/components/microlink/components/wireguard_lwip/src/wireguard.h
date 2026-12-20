@@ -79,6 +79,11 @@
 // data: WireGuard packet to send (handshake or transport data)
 // len: length of data
 // Returns: ERR_OK on success, error code on failure
+// esphome-tailcat: the tailnet packet filter. in: true = let this inbound IPv4 packet (the
+// first n bytes of it) through. out: note an outbound IPv4 packet. Device identity only.
+typedef bool (*wireguard_ip4_in_filter_fn)(const uint8_t *pkt, size_t n, void *ctx);
+typedef void (*wireguard_ip4_out_note_fn)(const uint8_t *pkt, size_t n, void *ctx);
+
 typedef err_t (*wireguard_derp_output_fn)(const uint8_t *peer_public_key, const uint8_t *data, size_t len, void *ctx);
 
 // Callback for sending WireGuard packets via external UDP socket (magicsock mode)
@@ -286,6 +291,11 @@ struct wireguard_device {
 
 	// Force all peer output through DERP relay (cellular mode)
 	bool force_derp_output;
+
+	// esphome-tailcat: tailnet packet filter hooks (wireguardif_set_ip4_filter), NULL = none
+	wireguard_ip4_in_filter_fn ip4_in_filter;
+	wireguard_ip4_out_note_fn ip4_out_note;
+	void *ip4_filter_ctx;
 
 	bool valid;
 };
