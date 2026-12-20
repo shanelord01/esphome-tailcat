@@ -41,12 +41,15 @@ jobs:
              -o /tmp/wg_identity_test
           /tmp/wg_identity_test
 
-      - name: Host test, tailnet packet filter
-        working-directory: microlink/components/microlink
+      - name: Upstream host tests (packet filter, WireGuard, crypto, NAT66) on this tree
+        # microlink's own suite, as its CI runs it, against the sources with Tailcat's hooks.
         run: |
-          cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude \
-             test/ml_filter_test.c src/ml_filter.c -o /tmp/ml_filter_test
-          /tmp/ml_filter_test
+          git clone --depth 1 --branch STABLE-2_2_0_RELEASE https://github.com/lwip-tcpip/lwip.git "$RUNNER_TEMP/lwip"
+          git clone --depth 1 --branch v1.7.18 https://github.com/DaveGamble/cJSON.git "$RUNNER_TEMP/cjson"
+          cmake -S microlink/test/host -B "$RUNNER_TEMP/build-host" \
+                -DLWIP_INCLUDE_DIR="$RUNNER_TEMP/lwip/src/include" -DCJSON_DIR="$RUNNER_TEMP/cjson"
+          cmake --build "$RUNNER_TEMP/build-host" -j
+          ctest --test-dir "$RUNNER_TEMP/build-host" --output-on-failure
 
   compile:
     # Builds this repository's own code: examples/tailcat.yaml with the component taken from the

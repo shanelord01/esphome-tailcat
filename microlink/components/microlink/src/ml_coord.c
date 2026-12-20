@@ -33,6 +33,9 @@
 #include "lwip/netdb.h"
 #include "lwip/ip6_addr.h"
 #include "mbedtls/base64.h"
+#include "mbedtls/platform_util.h"
+#include "esp_http_client.h"   /* esphome-tailcat: control plane Noise key */
+#include "esp_crt_bundle.h"
 #include <string.h>
 #include <errno.h>
 
@@ -40,6 +43,8 @@ static const char *TAG = "ml_coord";
 
 /* Effective control plane host: NVS override or compiled default */
 #define CTRL_HOST(ml) ((ml)->ctrl_host[0] ? (ml)->ctrl_host : ML_CTRL_HOST)
+/* esphome-tailcat: Host / :authority, with config.ctrl_port when it is not the default. */
+#define CTRL_AUTHORITY(ml) ((ml)->ctrl_authority[0] ? (ml)->ctrl_authority : CTRL_HOST(ml))
 
 /* Coordination state machine */
 typedef enum {
@@ -104,6 +109,35 @@ static int hex_to_bytes(const char *hex, uint8_t *bytes, size_t max_len) {
     }
     return hex_len / 2;
 }
+
+/* esphome-tailcat: cJSON parses recursively, one stack frame per nesting level. Control
+ * plane JSON is shallow, so anything nested deeper than this is refused before it can
+ * run the coord task's stack out. */
+#define ML_JSON_MAX_DEPTH 32
+static cJSON *json_parse_bounded_len(const char *text, size_t len) {
+    if (!text) return NULL;
+    int depth = 0;
+    bool in_str = false, esc = false;
+    for (size_t i = 0; i < len; i++) {
+        char c = text[i];
+        if (in_str) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') in_str = false;
+        } else if (c == '"') {
+            in_str = true;
+        } else if (c == '{' || c == '[') {
+            if (++depth > ML_JSON_MAX_DEPTH) {
+                ESP_LOGW(TAG, "JSON nested more than %d deep, dropped", ML_JSON_MAX_DEPTH);
+                return NULL;
+            }
+        } else if (c == '}' || c == ']') {
+            if (depth > 0) depth--;
+        }
+    }
+    return cJSON_ParseWithLength(text, len);
+}
+#define json_parse_bounded(text) ((text) ? json_parse_bounded_len((text), strlen(text) + 1) : NULL)
 
 /* Decode a 32-byte key. Only an exact 64-digit hex string counts: on any
  * other input the key is zeroed and false is returned, so a malformed key
@@ -356,6 +390,7 @@ static int noise_recv_payload(microlink_t *ml, ml_noise_state_t *noise,
     size_t pt_len = ct_len - 16;
     uint8_t *ciphertext = ml_psram_malloc(ct_len);
     if (!ciphertext) {
+        ml->ctrl_alloc_failed = true;   /* esphome-tailcat: see ctrl_nomem_streak */
         errno = ENOMEM;
         return -1;
     }
@@ -415,6 +450,21 @@ static int do_tcp_connect(microlink_t *ml) {
 #else
     const char *ctrl_port = "80";
 #endif
+    char ctrl_port_buf[6];   /* esphome-tailcat: config.ctrl_port */
+    if (ml->config.ctrl_port) {
+        snprintf(ctrl_port_buf, sizeof(ctrl_port_buf), "%u", (unsigned)ml->config.ctrl_port);
+        ctrl_port = ctrl_port_buf;
+    }
+#ifdef CONFIG_ML_CTRL_TLS
+    const unsigned ctrl_default_port = 443;
+#else
+    const unsigned ctrl_default_port = 80;
+#endif
+    ml->ctrl_authority[0] = '\0';
+    if (ml->config.ctrl_port && ml->config.ctrl_port != ctrl_default_port) {
+        snprintf(ml->ctrl_authority, sizeof(ml->ctrl_authority), "%s:%u", CTRL_HOST(ml),
+                 (unsigned)ml->config.ctrl_port);
+    }
 
     if (ml_getaddrinfo(CTRL_HOST(ml), ctrl_port, &hints, &res) != 0 || !res) {
         ESP_LOGE(TAG, "DNS resolve failed for %s", CTRL_HOST(ml));
@@ -531,6 +581,66 @@ static int complete_proactive_frames(microlink_t *ml, uint8_t **buf, int *len) {
     }
 }
 
+/* esphome-tailcat: fetch a custom control plane's Noise key from /key (config
+ * ctrl_fetch_noise_key). The key authenticates every later exchange, so it is only taken
+ * over https with the certificate checked, unless ctrl_key_http says otherwise. */
+#define CTRL_KEY_BODY_MAX 512
+static bool fetch_ctrl_noise_key(microlink_t *ml, uint8_t key_out[32]) {
+    char url[160];
+    const bool https = !ml->config.ctrl_key_http;
+    if (ml->config.ctrl_port) {
+        snprintf(url, sizeof(url), "%s://%s:%u/key?v=%d", https ? "https" : "http",
+                 CTRL_HOST(ml), (unsigned)ml->config.ctrl_port, ML_CTRL_PROTOCOL_VER);
+    } else {
+        snprintf(url, sizeof(url), "%s://%s/key?v=%d", https ? "https" : "http",
+                 CTRL_HOST(ml), ML_CTRL_PROTOCOL_VER);
+    }
+    if (!https) {
+        ESP_LOGW(TAG, "Control plane key over plain http (%s): anyone on the path can pose as "
+                      "the server", url);
+    }
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .crt_bundle_attach = https ? esp_crt_bundle_attach : NULL,
+        .timeout_ms = 10000,
+        .keep_alive_enable = false,
+        .disable_auto_redirect = true,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) return false;
+    bool ok = false;
+    char body[CTRL_KEY_BODY_MAX + 1];
+    int len = 0;
+    if (esp_http_client_open(client, 0) != ESP_OK) goto out;
+    if (esp_http_client_fetch_headers(client) < 0) goto out;
+    if (esp_http_client_get_status_code(client) != 200) {
+        ESP_LOGE(TAG, "Control plane key: HTTP %d from %s", esp_http_client_get_status_code(client), url);
+        goto out;
+    }
+    while (len < CTRL_KEY_BODY_MAX) {
+        int n = esp_http_client_read(client, body + len, CTRL_KEY_BODY_MAX - len);
+        if (n < 0) goto out;
+        if (n == 0) break;
+        len += n;
+    }
+    body[len] = '\0';
+    cJSON *j = json_parse_bounded_len(body, (size_t)len);
+    if (j) {
+        const cJSON *pk = cJSON_GetObjectItemCaseSensitive(j, "publicKey");
+        if (cJSON_IsString(pk) && strncmp(pk->valuestring, "mkey:", 5) == 0 &&
+            parse_key32(pk->valuestring + 5, key_out)) {
+            ok = true;
+        }
+        cJSON_Delete(j);
+    }
+    if (!ok) ESP_LOGE(TAG, "Control plane key: no valid publicKey in the reply from %s", url);
+out:
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    if (!ok && len == 0) ESP_LOGE(TAG, "Control plane key: fetch from %s failed", url);
+    return ok;
+}
+
 static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
     int64_t t_noise_start = esp_timer_get_time();
     /* A challenge belongs to one connection: never answer a previous one. */
@@ -543,6 +653,17 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
     const uint8_t *server_key = NULL;
     if (ml->ctrl_noise_pubkey_set) {
         server_key = ml->ctrl_noise_pubkey;
+    }
+    /* esphome-tailcat: a custom control plane's key, fetched before every handshake (a
+     * server can rotate it; a failed fetch fails the handshake, never falls back). */
+    static uint8_t fetched_server_key[32];
+    if (!server_key && ml->config.ctrl_fetch_noise_key && ml->ctrl_host[0]
+#ifdef CONFIG_ML_CTRL_NOISE_PUBKEY_HEX
+        && CONFIG_ML_CTRL_NOISE_PUBKEY_HEX[0] == '\0'
+#endif
+        ) {
+        if (!fetch_ctrl_noise_key(ml, fetched_server_key)) return -1;
+        server_key = fetched_server_key;
     }
 #ifdef CONFIG_ML_CTRL_NOISE_PUBKEY_HEX
     static uint8_t custom_server_key[32];
@@ -575,7 +696,10 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
 
     /* Send HTTP/1.1 Upgrade request with Noise msg1 in header */
     char *http_req = ml_psram_malloc(512 + b64_len);
-    if (!http_req) return -1;
+    if (!http_req) {
+        ml->ctrl_alloc_failed = true;   /* esphome-tailcat: see ctrl_nomem_streak */
+        return -1;
+    }
 
     int req_len = snprintf(http_req, 512 + b64_len,
         "POST /ts2021 HTTP/1.1\r\n"
@@ -586,7 +710,7 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
         "X-Tailscale-Handshake: %s\r\n"
         "Content-Length: 0\r\n"
         "\r\n",
-        CTRL_HOST(ml), msg1_b64);
+        CTRL_AUTHORITY(ml), msg1_b64);
 
     ESP_LOGI(TAG, "Sending Noise handshake (msg1=%d bytes, b64=%d chars)", (int)msg1_len, (int)b64_len);
 
@@ -599,7 +723,10 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
     /* Read HTTP response - use large recv() because server often sends
      * HTTP 101 headers + Noise msg2 + proactive frames in the same TCP segment */
     uint8_t *resp = ml_psram_malloc(2048);
-    if (!resp) return -1;
+    if (!resp) {
+        ml->ctrl_alloc_failed = true;   /* esphome-tailcat */
+        return -1;
+    }
 
     int total = coord_raw_recv(ml, resp, 2047);
     if (total <= 0) {
@@ -652,7 +779,10 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
         /* Need to read from socket - allocate buffer if not yet */
         if (!body_buf) {
             body_buf = ml_psram_malloc(512);
-            if (!body_buf) return -1;
+            if (!body_buf) {
+                ml->ctrl_alloc_failed = true;   /* esphome-tailcat */
+                return -1;
+            }
         }
         if (coord_recv(ml, body_buf + body_buf_len, 3 - body_buf_len) < 0) {
             ESP_LOGE(TAG, "Failed to read Noise msg2 header");
@@ -878,7 +1008,7 @@ static void process_proactive_frames(microlink_t *ml, ml_noise_state_t *noise) {
 
         if (json_start) {
             ESP_LOGI(TAG, "EarlyNoise JSON: %.80s", json_start);
-            cJSON *early_json = cJSON_Parse(json_start);
+            cJSON *early_json = json_parse_bounded(json_start);
             if (early_json) {
                 cJSON *challenge = cJSON_GetObjectItem(early_json, "nodeKeyChallenge");
                 if (challenge && cJSON_IsString(challenge)) {
@@ -1092,6 +1222,9 @@ static void add_hostinfo(microlink_t *ml, cJSON *root) {
     cJSON_AddItemToObject(root, "Hostinfo", hostinfo);
 }
 
+/* esphome-tailcat: the RegisterRequest carries the auth key; wipe its copies before free. */
+#define WIPE_FREE(p, n) do { mbedtls_platform_zeroize((p), (n)); free(p); } while (0)
+
 static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     int64_t t_reg_start = esp_timer_get_time();
 
@@ -1157,32 +1290,32 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
 
     /* Build HTTP/2 HEADERS + DATA frames */
     uint8_t *h2_buf = ml_psram_malloc(json_len + 512);
-    if (!h2_buf) { free(json_str); return -1; }
+    if (!h2_buf) { WIPE_FREE(json_str, json_len); return -1; }
 
     int h2_pos = 0;
 
     /* HEADERS frame (POST /machine/register) */
     int hdr_len = ml_h2_build_headers_frame(h2_buf + h2_pos, json_len + 512 - h2_pos,
                                               "POST", "/machine/register",
-                                              CTRL_HOST(ml), "application/json",
+                                              CTRL_AUTHORITY(ml), "application/json",
                                               1, false);
-    if (hdr_len < 0) { free(json_str); free(h2_buf); return -1; }
+    if (hdr_len < 0) { WIPE_FREE(json_str, json_len); WIPE_FREE(h2_buf, json_len + 512); return -1; }
     h2_pos += hdr_len;
 
     /* DATA frame (JSON body, END_STREAM) */
     int data_len = ml_h2_build_data_frame(h2_buf + h2_pos, json_len + 512 - h2_pos,
                                             (uint8_t *)json_str, json_len,
                                             1, true);
-    free(json_str);
-    if (data_len < 0) { free(h2_buf); return -1; }
+    WIPE_FREE(json_str, json_len);
+    if (data_len < 0) { WIPE_FREE(h2_buf, json_len + 512); return -1; }
     h2_pos += data_len;
 
     /* Encrypt and send as one Noise frame */
     if (noise_send(ml, noise, h2_buf, h2_pos) < 0) {
-        free(h2_buf);
+        WIPE_FREE(h2_buf, json_len + 512);
         return -1;
     }
-    free(h2_buf);
+    WIPE_FREE(h2_buf, json_len + 512);
 
     int64_t t_reg_sent = esp_timer_get_time();
     ESP_LOGI(TAG, "RegisterRequest sent (%d H2 bytes) [TIMING] send: %ld ms",
@@ -1337,7 +1470,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     char saved = parse_start[parse_len];
     parse_start[parse_len] = '\0';
 
-    cJSON *resp_json = cJSON_Parse(parse_start);
+    cJSON *resp_json = json_parse_bounded(parse_start);
     if (!resp_json) {
         ESP_LOGW(TAG, "Failed to parse RegisterResponse JSON (len=%d)", (int)parse_len);
         ESP_LOGW(TAG, "First 100 chars: %.100s", parse_start);
@@ -1433,6 +1566,10 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
                     }
                 }
             }
+        }
+        /* esphome-tailcat: the netcheck pick wins over the echo of an older PreferredDERP. */
+        if (ml->netcheck_region && !ml->config.preferred_derp_region) {
+            ml->derp_home_region = ml->netcheck_region;
         }
         /* Fallback: if server didn't assign a DERP region, use our configured default */
         if (ml->derp_home_region == 0) {
@@ -1897,6 +2034,10 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
             }
         }
     }
+    /* esphome-tailcat: the netcheck pick wins over the echo of an older PreferredDERP. */
+    if (ml->netcheck_region && !ml->config.preferred_derp_region) {
+        ml->derp_home_region = ml->netcheck_region;
+    }
     /* Fallback: if server didn't assign a DERP region, use our configured default */
     if (ml->derp_home_region == 0) {
         ml->derp_home_region = ML_DERP_REGION;
@@ -2034,6 +2175,9 @@ static void parse_derp_map_from_map(microlink_t *ml, cJSON *map_json) {
         ml->derp_region_count++;
     }
     ESP_LOGI(TAG, "DERPMap: parsed %d regions", ml->derp_region_count);
+    /* esphome-tailcat: the netcheck override measures on the long-poll loop, right after an
+     * H2 PING, so the sweep never holds a stream past the server's idle timeout. */
+    ml->netcheck_pending = true;
 }
 
 /* MapResponse bodies are a 4-byte length (little-endian; big-endian also
@@ -2101,7 +2245,7 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
 
     int hdr_len = ml_h2_build_headers_frame(h2_buf + h2_pos, json_len + 512,
                                               "POST", "/machine/map",
-                                              CTRL_HOST(ml), "application/json",
+                                              CTRL_AUTHORITY(ml), "application/json",
                                               3, false);
     if (hdr_len < 0) { free(json_str); free(h2_buf); return -1; }
     h2_pos += hdr_len;
@@ -2127,7 +2271,11 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
      * (v1 does the same with h2_buffer).
      * Smart timeout: extend to 60s for large tailnets (300+ peers = 240KB+). */
     uint8_t *h2_recv = ml_psram_malloc(ML_H2_BUFFER_SIZE);  /* 512KB for 300+ peer tailnets */
-    if (!h2_recv) return -1;
+    if (!h2_recv) {
+        ESP_LOGE(TAG, "Map fetch: cannot allocate %u KB", (unsigned)(ML_H2_BUFFER_SIZE / 1024));
+        ml->ctrl_alloc_failed = true;   /* esphome-tailcat */
+        return -1;
+    }
     size_t h2_total = 0;
 
     /* JSON (H2 DATA payloads) is compacted in place into h2_recv after the
@@ -2309,7 +2457,7 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
     char saved = parse_start[parse_len];
     parse_start[parse_len] = '\0';
 
-    cJSON *map_json = cJSON_Parse(parse_start);
+    cJSON *map_json = json_parse_bounded(parse_start);
     parse_start[parse_len] = saved;
 
     /* Raw JSON is no longer needed once the DOM exists — free it early */
@@ -2427,7 +2575,7 @@ static int do_start_long_poll(microlink_t *ml, ml_noise_state_t *noise, bool omi
     int h2_pos = 0;
     int hdr_len = ml_h2_build_headers_frame(h2_buf, json_len + 512,
                                               "POST", "/machine/map",
-                                              CTRL_HOST(ml), "application/json",
+                                              CTRL_AUTHORITY(ml), "application/json",
                                               5, false);
     if (hdr_len < 0) { free(json_str); free(h2_buf); return -1; }
     h2_pos += hdr_len;
@@ -2503,11 +2651,21 @@ static void log_map_health(cJSON *root) {
     }
 }
 
-static void lp_handle_message(microlink_t *ml, const char *json, size_t len) {
-    cJSON *update_json = cJSON_ParseWithLength(json, len);
+static int lp_handle_message(microlink_t *ml, const char *json, size_t len) {
+    cJSON *update_json = json_parse_bounded_len(json, len);
     if (!update_json) {
         ESP_LOGW(TAG, "Long-poll message: JSON parse failed (%u bytes)", (unsigned)len);
-        return;
+        /* esphome-tailcat: a lost update may have narrowed the ACLs. Drop every rule (nothing
+         * new gets in) and reconnect, which brings the full filter again. */
+        if (memmem(json, len, "\"PacketFilter", 13)) {
+            ESP_LOGW(TAG, "It carried a packet filter: filter cleared, reconnecting");
+            ml_filter_reset();
+            /* The reset also forgot our own addresses: make the receive path push them again. */
+            ml->filter_local_ip = 0;
+            ml->filter_local_ip6 = !ml->has_vpn_ip6;
+            return -1;
+        }
+        return 0;
     }
     ESP_LOGD(TAG, "Long-poll MapResponse update (%u bytes)", (unsigned)len);
     log_map_health(update_json);
@@ -2541,6 +2699,7 @@ static void lp_handle_message(microlink_t *ml, const char *json, size_t len) {
         parse_derp_map_from_map(ml, update_json);
     }
     cJSON_Delete(update_json);
+    return 0;
 }
 
 /* Read one Noise frame and append its plaintext to ml->coord_st.lp.h2.
@@ -2561,6 +2720,7 @@ static int lp_read_frame(microlink_t *ml, ml_noise_state_t *noise) {
     size_t pt_len = (size_t)ct_len - 16;
     if (!lp_reserve(&ml->coord_st.lp.h2, &ml->coord_st.lp.h2_cap, ml->coord_st.lp.h2_len + pt_len, SIZE_MAX)) {
         ESP_LOGE(TAG, "Long-poll: out of memory for H2 buffer");
+        ml->ctrl_alloc_failed = true;   /* esphome-tailcat */
         lp_reset(ml);
         return -1;
     }
@@ -2608,9 +2768,11 @@ static int lp_consume_h2(microlink_t *ml, ml_noise_state_t *noise, lp_h2_result_
                 r->stream5_heard = true;
                 if (f_len > 0) {
                     size_t need = ml->coord_st.lp.msg_len + f_len + 1;
-                    if (need > (size_t)ML_JSON_BUFFER_SIZE ||
+                    bool too_big = need > (size_t)ML_JSON_BUFFER_SIZE;
+                    if (too_big ||
                         !lp_reserve(&ml->coord_st.lp.msg, &ml->coord_st.lp.msg_cap, need,
                                     (size_t)ML_JSON_BUFFER_SIZE)) {
+                        if (!too_big) ml->ctrl_alloc_failed = true;   /* esphome-tailcat */
                         ESP_LOGE(TAG, "Long-poll message exceeds %u KB buffer; reconnecting",
                                  (unsigned)(ML_JSON_BUFFER_SIZE / 1024));
                         lp_reset(ml);
@@ -2683,7 +2845,10 @@ static int lp_drain_messages(microlink_t *ml) {
         }
         if (ml->coord_st.lp.msg_len - mpos - 4 < mlen) break;  /* incomplete message */
         if (mlen > 0) {
-            lp_handle_message(ml, (const char *)(m + 4), mlen);
+            if (lp_handle_message(ml, (const char *)(m + 4), mlen) < 0) {
+                lp_reset(ml);
+                return -1;
+            }
         }
         mpos += 4 + mlen;
     }
@@ -2769,7 +2934,7 @@ static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
             ESP_LOGI(TAG, "Initial netmap complete: %d bytes (%lums)",
                      (int)msg_len, (unsigned long)(ml_get_time_ms() - recv_start_ms));
         } else if (msg_len == 0 && have > 0 && mb[0] == '{') {
-            cJSON *probe = cJSON_ParseWithLength((const char *)mb, have);
+            cJSON *probe = json_parse_bounded_len((const char *)mb, have);
             if (probe) {
                 cJSON_Delete(probe);
                 msg_len = have;
@@ -2812,7 +2977,7 @@ static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
     }
 
     /* Parse the body (skipping the prefix), cut at msg_len. */
-    cJSON *map_json = cJSON_ParseWithLength((const char *)ml->coord_st.lp.msg + msg_off, msg_len);
+    cJSON *map_json = json_parse_bounded_len((const char *)ml->coord_st.lp.msg + msg_off, msg_len);
     if (!map_json) {
         const char *err = cJSON_GetErrorPtr();
         ESP_LOGE(TAG, "Initial netmap JSON parse failed near: %.50s", err ? err : "unknown");
@@ -2932,7 +3097,7 @@ static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
     int h2_pos = 0;
     int hdr_len = ml_h2_build_headers_frame(h2_buf, json_len + 512,
                                               "POST", "/machine/map",
-                                              CTRL_HOST(ml), "application/json",
+                                              CTRL_AUTHORITY(ml), "application/json",
                                               sid, false);
     if (hdr_len < 0) { free(json_str); free(h2_buf); return -1; }
     h2_pos += hdr_len;
@@ -3270,6 +3435,7 @@ void ml_coord_task(void *arg) {
 
             state = COORD_LONG_POLL;
             ml->state = ML_STATE_CONNECTED;
+            ml->ctrl_was_connected = true;   /* esphome-tailcat */
             reconnect_attempts = 0;
             ml_ota_confirm();
             last_activity_ms = ml_get_time_ms();
@@ -3492,6 +3658,15 @@ void ml_coord_task(void *arg) {
                     int ping_ret = noise_send(ml, &noise, ping_frame, sizeof(ping_frame));
                     if (ping_ret >= 0) {
                         last_h2_ping_ms = now;
+                        /* esphome-tailcat: netcheck override, after a DERPMap. The PING just
+                         * sent covers the sweep; a new home region goes out at once. */
+                        if (ml->netcheck_pending) {
+                            ml->netcheck_pending = false;
+                            if (ml_netcheck_apply(ml) && do_send_endpoint_update(ml, &noise) < 0) {
+                                ESP_LOGW(TAG, "Endpoint update with the new home region failed");
+                            }
+                            now = ml_get_time_ms();
+                        }
                     } else {
                         ESP_LOGW(TAG, "H2 PING send failed, reconnecting");
                         state = COORD_RECONNECTING;
@@ -3520,6 +3695,17 @@ void ml_coord_task(void *arg) {
 
                 ESP_LOGI(TAG, "Reconnecting in %lu ms (attempt %d)",
                          (unsigned long)backoff_ms, reconnect_attempts + 1);
+
+                /* esphome-tailcat: count sessions in a row that ended for lack of memory
+                 * for the map (once per session: this state repeats each backoff cycle). A
+                 * board that never fitted the map is not counted, so it is not restarted
+                 * in a loop. */
+                if (ml->ctrl_alloc_failed && ml->ctrl_was_connected) {
+                    if (ml->ctrl_nomem_streak < 255) ml->ctrl_nomem_streak++;
+                } else {
+                    ml->ctrl_nomem_streak = 0;   /* this attempt ended for another reason */
+                }
+                ml->ctrl_alloc_failed = false;
 
                 /* Notify the host like CONNECTED and AUTH_FAILED do, so a
                  * status display does not keep showing "connected" through an

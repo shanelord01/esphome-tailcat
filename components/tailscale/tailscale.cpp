@@ -256,7 +256,13 @@ void TailscaleComponent::start_microlink_() {
   config.auth_key = effective_key.c_str();
   config.device_name = this->hostname_.empty() ? nullptr : this->hostname_.c_str();
   config.max_peers = this->max_peers_;
-  config.ctrl_host = this->login_server_.empty() ? nullptr : this->login_server_.c_str();
+  config.ctrl_host = this->login_host_.empty() ? nullptr : this->login_host_.c_str();
+  if (!this->login_host_.empty()) {
+    // A custom control plane: its Noise key comes from its /key endpoint.
+    config.ctrl_port = this->login_port_;
+    config.ctrl_fetch_noise_key = true;
+    config.ctrl_key_http = this->login_plain_http_;
+  }
   // Netcheck-driven home-DERP selection. Without this the home region is the
   // built-in default (or derp_region; the map's first usable region when that
   // one is missing), which never changes — a device far from that region

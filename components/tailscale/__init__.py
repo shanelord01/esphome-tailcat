@@ -124,6 +124,32 @@ def _validate_tailcat(config):
     return config
 
 
+def _validate_login_server(value):
+    """[https://|http://]host[:port], no path. No scheme means https."""
+    import re
+
+    value = cv.string(value).strip()
+    if not value:
+        return ""
+    m = re.fullmatch(r"(?:(https?)://)?([A-Za-z0-9.-]{1,63})(?::(\d{1,5}))?/?", value)
+    if not m:
+        raise cv.Invalid(
+            "login_server: give a host name, optionally with https:// or http:// and a port "
+            "(for example https://headscale.example.com)"
+        )
+    port = int(m.group(3)) if m.group(3) else 0
+    if port > 65535:
+        raise cv.Invalid("login_server: port out of range")
+    return value
+
+
+def _parse_login_server(value):
+    import re
+
+    m = re.fullmatch(r"(?:(https?)://)?([A-Za-z0-9.-]+)(?::(\d+))?/?", value)
+    return (m.group(1) or "https"), m.group(2), int(m.group(3) or 0)
+
+
 def _validate_derp_choice(config):
     if CONF_DERP_REGION in config and config[CONF_NETCHECK_OVERRIDE]:
         raise cv.Invalid(
@@ -140,7 +166,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_AUTH_KEY, default=""): cv.string,
             cv.Optional(CONF_HOSTNAME, default=""): cv.string,
             cv.Optional(CONF_MAX_PEERS, default=16): cv.int_range(min=1, max=64),
-            cv.Optional(CONF_LOGIN_SERVER, default=""): cv.string,
+            cv.Optional(CONF_LOGIN_SERVER, default=""): _validate_login_server,
             # esphome-tailcat: telemetry is removed. The option is still accepted, and ignored,
             # so existing configs keep validating.
             cv.Optional(CONF_DISABLE_TELEMETRY): cv.boolean,
@@ -198,7 +224,12 @@ async def to_code(config):
     cg.add(var.set_max_peers(config[CONF_MAX_PEERS]))
 
     if config[CONF_LOGIN_SERVER]:
+        scheme, host, port = _parse_login_server(config[CONF_LOGIN_SERVER])
         cg.add(var.set_login_server(config[CONF_LOGIN_SERVER]))
+        cg.add(var.set_login_host(host, port, scheme == "http"))
+        if scheme == "https":
+            # The ts2021 connection itself runs over TLS, checked against the CA bundle.
+            add_idf_sdkconfig_option("CONFIG_ML_CTRL_TLS", True)
 
     cg.add(var.set_netcheck_override(config[CONF_NETCHECK_OVERRIDE]))
     cg.add(var.set_derp_tls_verify(config[CONF_DERP_TLS_VERIFY]))

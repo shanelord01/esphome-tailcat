@@ -433,6 +433,31 @@ static int poll_derp_read(ml_relay_t *r) {
         return -1;
     }
 
+    /* esphome-tailcat: a relayed packet larger than any WireGuard packet microlink takes is
+     * read into a small buffer and dropped, rather than given a buffer of its full size: any
+     * peer can send one through the relay. The stream stays aligned. */
+    if (frame_type == DERP_FRAME_RECV_PACKET && len > 32 + ML_DERP_MAX_FRAME) {
+        uint8_t sink[256];
+        uint32_t left = len;
+        uint64_t drain_start = ml_get_time_ms();
+        while (left > 0) {
+            if (ml_get_time_ms() - drain_start > 5000) {
+                ESP_LOGW(TAG, "DERP oversized frame: timeout with %lu bytes left", (unsigned long)left);
+                return -1;
+            }
+            n = mbedtls_ssl_read(&r->conn->ssl, sink, left < sizeof(sink) ? left : sizeof(sink));
+            if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE ||
+                n == MBEDTLS_ERR_SSL_TIMEOUT) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
+            if (n <= 0) return -1;
+            left -= (uint32_t)n;
+        }
+        ESP_LOGW(TAG, "Dropped a relayed packet of %lu bytes (too large)", (unsigned long)len);
+        return 1;
+    }
+
     /* Read frame payload - we already got the header so payload should follow.
      * Use longer timeout (2s) since we KNOW data is coming. */
     uint8_t *buf = ml_psram_malloc(len);

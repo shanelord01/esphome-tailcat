@@ -119,9 +119,10 @@ extern "C" {
  * fallback used before the first DERPMap arrives (ml_derp.c's ml_derp_connect
  * uses the real per-region host from the parsed DERPMap once available). */
 #define ML_DERP_REGION_DEFAULT  CONFIG_ML_DERP_REGION
-/* esphome-tailcat: config.preferred_derp_region when set. Needs a microlink_t *ml in scope. */
+/* esphome-tailcat: config.preferred_derp_region when set, else the region the netcheck
+ * override picked, else the Kconfig default. Needs a microlink_t *ml in scope. */
 #define ML_DERP_REGION          (ml->config.preferred_derp_region ? ml->config.preferred_derp_region \
-                                                                  : ML_DERP_REGION_DEFAULT)
+                                 : ml->netcheck_region ? ml->netcheck_region : ML_DERP_REGION_DEFAULT)
 #define ML_DERP_HOST            "derp9e.tailscale.com"
 #define ML_DERP_PORT            443
 
@@ -633,6 +634,21 @@ struct microlink_s {
     ml_derp_region_t derp_regions[ML_MAX_DERP_REGIONS];
     uint8_t derp_region_count;
     uint16_t derp_home_region;      /* Our PreferredDERP region */
+    /* esphome-tailcat: netcheck override (config.netcheck_override_enabled), see
+     * ml_netcheck_apply in ml_netcheck.c. Owned by the coord task. */
+    uint16_t netcheck_region;       /* home region picked by latency, 0 = none yet */
+    uint16_t derp_rtt_ms[ML_MAX_DERP_REGIONS];   /* aligned with derp_regions[], 0 = no answer */
+    uint32_t netcheck_map_fp;       /* fingerprint of the map last measured */
+    uint64_t netcheck_done_ms;      /* when, 0 = never */
+    uint16_t netcheck_best;         /* fastest usable region of that measurement */
+    bool netcheck_pending;          /* a DERPMap arrived: measure on the long-poll loop */
+    /* esphome-tailcat: control sessions in a row that ended because a map buffer could not
+     * be allocated, counted once this instance has been connected (coord task only). The
+     * heap does not defragment by waiting, so the owner may restart the stack, which
+     * fetches the map first as boot does. Read by microlink_get_ctrl_nomem_streak. */
+    volatile uint8_t ctrl_nomem_streak;
+    bool ctrl_alloc_failed;
+    bool ctrl_was_connected;
 
     /* Key expiry (parsed from MapResponse self-node) */
     int64_t key_expiry_epoch;       /* Unix epoch seconds, 0 = no expiry */
@@ -667,6 +683,7 @@ struct microlink_s {
      * Set from config struct or NVS at boot for Headscale/Ionscale/custom
      * coordinators. */
     char ctrl_host[64];
+    char ctrl_authority[72];        /* esphome-tailcat: host:port when the port is not the default */
 
     /* Control plane Noise public key override (from config struct;
      * ctrl_noise_pubkey_set false = use CONFIG_ML_CTRL_NOISE_PUBKEY_HEX
@@ -775,6 +792,23 @@ void ml_derp_region_from_json(ml_derp_region_t *r, const struct cJSON *region_ob
 uint16_t ml_netcheck_pick_best_in(microlink_t *ml, const ml_derp_region_t *regions,
                                   int region_count, uint16_t *rtt_ms);
 bool ml_netcheck_region_can_be_home(const ml_derp_region_t *r);
+
+/* esphome-tailcat: after a DERPMap, measure the regions and move the home region when the
+ * netcheck override is on. Returns true when the home region changed (the control plane
+ * then needs an endpoint update carrying the new PreferredDERP). */
+bool ml_netcheck_apply(microlink_t *ml);
+
+/* Whether the home region in use stays although another region measured faster. The
+ * reference client's rule (tailscale net/netcheck, addReportHistoryAndSetPreferredDERP):
+ * a region that still answers is kept unless the fastest one is at least min_gain_ms AND
+ * a third faster, so two regions a few ms apart do not trade places on every map. */
+static inline bool ml_netcheck_keep_current(uint16_t cur_rtt_ms, uint16_t best_rtt_ms,
+                                            bool cur_reachable, uint32_t min_gain_ms) {
+    if (!cur_reachable) return false;
+    if ((int64_t)cur_rtt_ms - (int64_t)best_rtt_ms < (int64_t)min_gain_ms) return true;
+    if ((uint32_t)best_rtt_ms * 3 > (uint32_t)cur_rtt_ms * 2) return true;
+    return false;
+}
 
 /* ml_coord.c */
 void ml_coord_task(void *arg);

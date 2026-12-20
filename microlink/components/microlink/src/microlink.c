@@ -445,9 +445,6 @@ microlink_t *microlink_init(const microlink_config_t *config) {
 
     /* Copy config */
     ml->config = *config;
-    if (ml->config.netcheck_override_enabled) {   /* esphome-tailcat */
-        ESP_LOGW(TAG, "netcheck_override is not supported in this build yet: the home DERP region is fixed");
-    }
     if (ml->config.max_peers == 0) ml->config.max_peers = ML_MAX_PEERS;
     if (ml->config.max_peers > ML_MAX_PEERS) ml->config.max_peers = ML_MAX_PEERS;
     ml->config.enable_derp = true;  /* Always need DERP for relay */
@@ -1047,11 +1044,11 @@ bool microlink_restart_requested(const microlink_t *ml) {   /* esphome-tailcat *
 }
 
 uint8_t microlink_get_ctrl_nomem_streak(const microlink_t *ml) {   /* esphome-tailcat */
-    (void)ml;
-    return 0;
+    return ml ? ml->ctrl_nomem_streak : 0;
 }
 
 bool microlink_map_stale(const microlink_t *ml) {   /* esphome-tailcat */
+    /* Upstream fetches the full map on every reconnect, so it is never left stale. */
     (void)ml;
     return false;
 }

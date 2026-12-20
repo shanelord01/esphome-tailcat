@@ -19,3 +19,4 @@ telemetry/.wrangler/
 # esphome-tailcat
 .DS_Store
 /build/
+microlink/components/microlink/ml_config_override.h

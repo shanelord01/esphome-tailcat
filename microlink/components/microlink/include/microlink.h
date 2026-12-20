@@ -54,6 +54,14 @@ typedef struct {
     const uint8_t *ctrl_noise_pubkey; /* Server Noise public key (32 bytes),
                                         e.g. fetched from https://<host>/key?v=131
                                         at provisioning time */
+    /* esphome-tailcat: a custom control plane (Headscale). ctrl_port: 0 = 443 with
+     * CONFIG_ML_CTRL_TLS, else 80. ctrl_fetch_noise_key: without ctrl_noise_pubkey or
+     * CONFIG_ML_CTRL_NOISE_PUBKEY_HEX, fetch the Noise key from /key on ctrl_host before each
+     * handshake: over https with the certificate checked against the ESP-IDF bundle, or over
+     * plain http when ctrl_key_http is set (unauthenticated, for test servers only). */
+    uint16_t ctrl_port;
+    bool ctrl_fetch_noise_key;
+    bool ctrl_key_http;
 
     /* Some headscale-based controllers never respond to the initial
      * Stream=false MapRequest (e.g. ZTL: 60s of zero bytes -> Empty
@@ -96,7 +104,9 @@ typedef struct {
     const char *ipn_version;        /* Hostinfo.IPNVersion (version.Long() shape), NULL = omit */
     uint16_t preferred_derp_region; /* home DERP region, 0 = CONFIG_ML_DERP_REGION */
     bool derp_tls_no_verify;        /* tailnet relay: skip the certificate check (own DERP) */
-    /* Pick the home region by measured latency (not ported yet: ignored, with a warning). */
+    /* Pick the home region by measured latency after each DERPMap (ignored when
+     * preferred_derp_region is set); threshold: how much faster (ms, and a third) another
+     * region must be to move. */
     bool netcheck_override_enabled;
     uint32_t netcheck_override_threshold_ms;
 
@@ -252,8 +262,9 @@ int64_t microlink_get_key_expiry(const microlink_t *ml);
 /* True when only a new instance can recover (never set here: an expired key re-registers
  * in place). */
 bool microlink_restart_requested(const microlink_t *ml);
-/* Control-connection out-of-memory streak, and whether the tailnet map is stale for lack
- * of memory (small-RAM map handling is not ported yet: always 0 and false). */
+/* Control sessions in a row that ended for lack of memory for the tailnet map (after the
+ * first connect), and whether the map is stale for lack of memory (never: every reconnect
+ * fetches the full map). */
 uint8_t microlink_get_ctrl_nomem_streak(const microlink_t *ml);
 bool microlink_map_stale(const microlink_t *ml);
 
