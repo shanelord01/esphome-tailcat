@@ -31,10 +31,11 @@ jobs:
           /tmp/tailcat_wire_test
 
       - name: Host test, second WireGuard identity
+        # x25519.c's mul() reads only nb limbs of its third argument, which GCC can't see.
         working-directory: microlink/components/microlink
         run: |
           W=components/wireguard_lwip/src
-          cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare \
+          cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -Wno-stringop-overread \
              -Wno-unterminated-string-initialization -Itest/wg_stubs -I$W test/wg_identity_test.c \
              $W/wireguard.c $W/crypto.c $W/crypto/refc/{blake2s,chacha20,chacha20poly1305,poly1305-donna,x25519}.c \
              -o /tmp/wg_identity_test
