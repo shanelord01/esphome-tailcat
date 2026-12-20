@@ -22,6 +22,6 @@ Headscale (`login_server`) is kept for parity but is untested on hardware, and t
 
 Run in order. Stop and report at the first surprise.
 
-1. Tailcat alone, on an erased board: the relay connects and registers, a phone reaches the web page through Tailcat, and Re-pair, Reset Identity and the VPN switch work.
+1. Tailcat alone, on an erased board: the relay connects and registers, and the Tailcat command-line client on mac-mini (a key on the allow list) loads the web page through Tailcat while a key not on the list gets no answer. Re-pair gives a new address that answers while the old one goes quiet, Reset Identity gives a new address kept after a restart, and the VPN switch stops and restarts it. Run the client checks again with the board side by side with the tailnet.
 2. Saved auth key: flash a build with the auth key entity, enter a dummy key, then flash a Tailcat-only build. It logs the warning and never contacts the control server.
 3. Side by side: tailnet and Tailcat together, with the board on a single-use key tagged `tag:tailcat-test`. A temporary policy grant lets Shane's computers reach it on tcp 80 only: the web page loads from mac-mini, ping from mac-mini is dropped by the board's own filter, and Home Assistant is refused. `netcheck_override` on; 30 minutes with steady memory. The temporary policy and key are removed afterwards.
