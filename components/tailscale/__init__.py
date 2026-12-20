@@ -298,6 +298,12 @@ async def to_code(config):
     # esphome-tailcat: no CONFIG_LWIP_IP_FORWARD. This component never advertises routes, and with forwarding
     # on, lwIP sent any tunnel packet not addressed to the device out to the LAN.
     add_idf_sdkconfig_option("CONFIG_LWIP_IPV6", True)
+    # ESP-IDF 6 takes an interface's state pointer for its own record unless PPP or bridge
+    # support is built in, and microlink's WireGuard interface keeps its device there: the
+    # device panics in esp_netif_is_netif_up as the tunnel comes up. PPP support moves IDF's
+    # record into client data, which is empty on that interface. Remove once
+    # CamM2325/microlink issue 48 is fixed (docs/adr/0008).
+    add_idf_sdkconfig_option("CONFIG_LWIP_PPP_SUPPORT", True)
     add_idf_sdkconfig_option("CONFIG_LWIP_CHECK_THREAD_SAFETY", False)
     add_idf_sdkconfig_option("CONFIG_LWIP_MAX_SOCKETS", 24)
     add_idf_sdkconfig_option("CONFIG_MBEDTLS_CERTIFICATE_BUNDLE", True)
