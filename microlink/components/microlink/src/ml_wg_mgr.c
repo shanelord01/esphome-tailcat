@@ -176,6 +176,9 @@ static inline bool is_lan_ip(uint32_t ip) {
 /* Pending DISCO probe tracking */
 typedef struct {
     uint8_t txid[DISCO_TXID_LEN];
+    /* esphome-tailcat: where this ping went (host byte order), 0 for the relay. Each
+     * destination gets its own ping and txid, and a direct PONG sets the endpoint to this
+     * address, never to the address the PONG came from, as the reference client does. */
     uint32_t dest_ip;
     uint16_t dest_port;
     uint64_t sent_ms;
@@ -183,7 +186,8 @@ typedef struct {
     bool active;
 } disco_probe_t;
 
-#define MAX_PENDING_PROBES 32
+/* esphome-tailcat: 64 (was 32), as each destination now takes a slot of its own. */
+#define MAX_PENDING_PROBES 64
 static disco_probe_t pending_probes[MAX_PENDING_PROBES];
 
 /* ============================================================================
@@ -237,7 +241,10 @@ static int disco_udp_sendto(microlink_t *ml, const uint8_t *data, size_t len,
 static err_t wg_derp_output_cb(const uint8_t *peer_public_key,
                                 const uint8_t *data, size_t len, void *ctx) {
     microlink_t *ml = (microlink_t *)ctx;
-    if (!ml || !ml->derp.connected) {
+    /* esphome-tailcat: check the relay this peer's packets go out on (the tailnet's or
+     * Tailcat's), not always the tailnet's. */
+    ml_relay_t *relay = ml ? ml_relay_for_key(ml, peer_public_key) : NULL;
+    if (!relay || !relay->conn->connected) {
         ESP_LOGW(TAG, "DERP output cb: not connected, dropping %d bytes", (int)len);
         return ERR_CONN;
     }
@@ -288,7 +295,7 @@ static err_t wg_derp_output_cb(const uint8_t *peer_public_key,
         }
     }
 
-    esp_err_t err = ml_derp_queue_send(ml, peer_public_key, data, len);
+    esp_err_t err = ml_relay_queue_send(relay, peer_public_key, data, len);
     return (err == ESP_OK) ? ERR_OK : ERR_MEM;
 }
 
@@ -584,6 +591,7 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
 
     /* Register output callbacks for magicsock mode */
     wireguardif_set_derp_output(netif, wg_derp_output_cb, ml);
+    ml_filter_attach(netif);   /* esphome-tailcat: the tailnet's ACLs on inbound IPv4 */
     wireguardif_set_udp_output(netif, wg_udp_output_cb, ml);
     ml->wg_tx_copyfree = true;
     wireguardif_set_tx_pbuf_output(netif, wg_tx_pbuf_alloc_cb, wg_udp_pbuf_output_cb, ml);
@@ -889,6 +897,18 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         return -1;  /* Silently skip — peer not in allowlist */
     }
 
+    /* esphome-tailcat: a key an active peer of the other kind holds is refused, so one key
+     * never serves both identities (the meow handler checks the other direction). */
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        const ml_peer_t *o = &ml->peers[i];
+        if (o->active && o->kind != update->kind &&
+            memcmp(o->public_key, update->public_key, 32) == 0) {
+            ESP_LOGW(TAG, "Peer %s: key already used by a %s peer, not added", update->hostname,
+                     o->kind == ML_PEER_KIND_TAILCAT ? "Tailcat" : "tailnet");
+            return -1;
+        }
+    }
+
     /* Check if peer already exists */
     int idx = find_peer_by_key_kind(ml, update->public_key, update->kind);
     if (idx >= 0) {
@@ -1162,7 +1182,10 @@ static void process_peer_updates(microlink_t *ml) {
  * DISCO Protocol
  * ========================================================================== */
 
+/* esphome-tailcat: dest_ip/dest_port (host byte order) is where this ping goes, 0/0 for
+ * the relay. */
 static void disco_build_ping(microlink_t *ml, int peer_idx,
+                               uint32_t dest_ip, uint16_t dest_port,
                                uint8_t *out, size_t *out_len) {
     ml_peer_t *p = &ml->peers[peer_idx];
 
@@ -1197,11 +1220,22 @@ static void disco_build_ping(microlink_t *ml, int peer_idx,
 
     /* Track pending probe */
     bool registered = false;
+    /* esphome-tailcat: a full table gives up its oldest probe, so the newest ping (often the
+     * heartbeat to the best path) is never the one left unmatched. */
+    int oldest = -1;
+    for (int i = 0; i < MAX_PENDING_PROBES; i++) {
+        if (!pending_probes[i].active) { oldest = -1; break; }
+        if (oldest < 0 || pending_probes[i].sent_ms < pending_probes[oldest].sent_ms) oldest = i;
+    }
+    const bool evicted = oldest >= 0;
+    if (evicted) pending_probes[oldest].active = false;
     for (int i = 0; i < MAX_PENDING_PROBES; i++) {
         if (!pending_probes[i].active) {
             memcpy(pending_probes[i].txid, txid, DISCO_TXID_LEN);
             pending_probes[i].peer_index = peer_idx;
             pending_probes[i].sent_ms = ml_get_time_ms();
+            pending_probes[i].dest_ip = dest_ip;
+            pending_probes[i].dest_port = dest_port;
             pending_probes[i].active = true;
             registered = true;
             ESP_LOGD(TAG, "Probe registered slot=%d peer=%s txid=%02x%02x%02x%02x",
@@ -1209,7 +1243,8 @@ static void disco_build_ping(microlink_t *ml, int peer_idx,
             break;
         }
     }
-    if (!registered) {
+    (void)registered;
+    if (evicted) {
         /* Rate-limited: when the table saturates this fires many times a second,
          * and the logging itself starves the task watchdog (observed: reboot
          * loop under a DISCO storm from a single busy peer). One line every
@@ -1219,7 +1254,7 @@ static void disco_build_ping(microlink_t *ml, int peer_idx,
         static uint32_t full_suppressed = 0;
         uint64_t now_ms = ml_get_time_ms();
         if (now_ms - last_full_log_ms > 10000) {
-            ESP_LOGW(TAG, "DISCO probe table full (%d slots), pong will be unmatched"
+            ESP_LOGW(TAG, "DISCO probe table full (%d slots), oldest probe given up"
                           " (%lu more suppressed in the last 10s)",
                      MAX_PENDING_PROBES, (unsigned long)full_suppressed);
             last_full_log_ms = now_ms;
@@ -1284,9 +1319,6 @@ static void disco_send_ping_to_peer(microlink_t *ml, int peer_idx, bool force) {
 
     uint8_t pkt[256];
     size_t pkt_len = 0;
-    disco_build_ping(ml, peer_idx, pkt, &pkt_len);
-
-    if (pkt_len == 0) return;
 
     bool direct_sent = false;
 
@@ -1294,6 +1326,8 @@ static void disco_send_ping_to_peer(microlink_t *ml, int peer_idx, bool force) {
      * This is critical for heartbeat pings to renew trust_until_ms.
      * A DERP pong would arrive with via_derp=true and NOT renew trust. */
     if (p->has_direct_path && p->best_ip != 0 && p->best_port != 0) {
+        disco_build_ping(ml, peer_idx, p->best_ip, p->best_port, pkt, &pkt_len);
+        if (pkt_len == 0) return;
         disco_udp_sendto(ml, pkt, pkt_len, p->best_ip, p->best_port);
         direct_sent = true;
     }
@@ -1307,6 +1341,9 @@ static void disco_send_ping_to_peer(microlink_t *ml, int peer_idx, bool force) {
                     /* Skip if same as best_ip (already sent) */
                     if (p->endpoints[i].ip == p->best_ip &&
                         p->endpoints[i].port == p->best_port) continue;
+                    disco_build_ping(ml, peer_idx, p->endpoints[i].ip, p->endpoints[i].port,
+                                     pkt, &pkt_len);
+                    if (pkt_len == 0) return;
                     int ret = disco_udp_sendto(ml, pkt, pkt_len, p->endpoints[i].ip, p->endpoints[i].port);
                     if (!direct_sent) {  /* Log only first direct send per peer */
                         ESP_LOGI(TAG, "  direct probe -> %d.%d.%d.%d:%d (%d eps, ret=%d)",
@@ -1332,6 +1369,8 @@ static void disco_send_ping_to_peer(microlink_t *ml, int peer_idx, bool force) {
      * Skip DERP for heartbeat pings when direct path is active to avoid
      * DERP pong stealing the probe match from the direct pong. */
     if (!p->has_direct_path || !direct_sent) {
+        disco_build_ping(ml, peer_idx, 0, 0, pkt, &pkt_len);
+        if (pkt_len == 0) return;
         ml_derp_queue_send(ml, p->public_key, pkt, pkt_len);
         ESP_LOGD(TAG, "DISCO PING -> %s via DERP", p->hostname);
     } else {
@@ -1424,6 +1463,14 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
         }
 
         ml_peer_t *p = &ml->peers[peer_idx];
+        /* esphome-tailcat: the PONG must come from the peer this probe was for (else the probe
+         * stays pending), and a direct one moves the endpoint to the address the ping went
+         * to, not to the PONG's source: a PONG resent from elsewhere (a relay operator or an
+         * on-path observer replaying it) cannot redirect the peer. */
+        if (memcmp(p->disco_key, sender_disco_key, 32) != 0) continue;
+        const uint32_t to_ip = pending_probes[i].dest_ip;
+        const uint16_t to_port = pending_probes[i].dest_port;
+        const bool direct = !pkt->via_derp && to_ip != 0;
         uint64_t rtt_ms = now - pending_probes[i].sent_ms;
 
         ESP_LOGD(TAG, "DISCO PONG from %s: RTT=%llu ms (via %s)",
@@ -1443,13 +1490,13 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
          * only moves on clearly better latency; without per-endpoint
          * latency here the rule is: keep the best while it answered within
          * that window, let another address take over once it went quiet. */
-        if (!pkt->via_derp && pkt->src_ip != 0 && p->has_direct_path &&
-            (p->best_ip != pkt->src_ip || p->best_port != pkt->src_port) &&
+        if (direct && p->has_direct_path &&
+            (p->best_ip != to_ip || p->best_port != to_port) &&
             (now - p->best_last_pong_ms) < ML_DISCO_BEST_STICKY_MS) {
             ESP_LOGD(TAG, "PONG from %s via %d.%d.%d.%d:%d, keeping best %d.%d.%d.%d:%d (answered %llu ms ago)",
                      p->hostname,
-                     (int)((pkt->src_ip >> 24) & 0xFF), (int)((pkt->src_ip >> 16) & 0xFF),
-                     (int)((pkt->src_ip >> 8) & 0xFF), (int)(pkt->src_ip & 0xFF), (int)pkt->src_port,
+                     (int)((to_ip >> 24) & 0xFF), (int)((to_ip >> 16) & 0xFF),
+                     (int)((to_ip >> 8) & 0xFF), (int)(to_ip & 0xFF), (int)to_port,
                      (int)((p->best_ip >> 24) & 0xFF), (int)((p->best_ip >> 16) & 0xFF),
                      (int)((p->best_ip >> 8) & 0xFF), (int)(p->best_ip & 0xFF), (int)p->best_port,
                      (unsigned long long)(now - p->best_last_pong_ms));
@@ -1457,15 +1504,15 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
             matched = true;
             break;
         }
-        if (!pkt->via_derp && pkt->src_ip != 0) {
-            p->best_ip = pkt->src_ip;
-            p->best_port = pkt->src_port;
+        if (direct) {
+            p->best_ip = to_ip;
+            p->best_port = to_port;
             p->best_last_pong_ms = now;
             p->has_direct_path = true;
             p->trust_until_ms = now + ML_DISCO_TRUST_DURATION_MS;
             /* Phase 1.5g — a direct PONG arrived; clear the DERP-only flag so
              * we'll switch back to direct (handled by wireguardif_update_endpoint
-             * a few lines below with the new pkt->src_ip:src_port). */
+             * a few lines below with the new to_ip:to_port). */
             p->derp_fallback_active = false;
 
             /* Update WireGuard endpoint to direct path.
@@ -1476,9 +1523,9 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
                 struct netif *netif = (struct netif *)ml->wg_netif;
                 ip_addr_t ep_ip;
                 IP_SET_TYPE_VAL(ep_ip, IPADDR_TYPE_V4);
-                ip4_addr_set_u32(ip_2_ip4(&ep_ip), htonl(pkt->src_ip));
+                ip4_addr_set_u32(ip_2_ip4(&ep_ip), htonl(to_ip));
                 wireguardif_update_endpoint(netif, (u8_t)p->wg_peer_index,
-                                             &ep_ip, pkt->src_port);
+                                             &ep_ip, to_port);
 
                 /* Only call connect (forces handshake) if:
                  * 1. Peer has an active WG session, AND
@@ -1490,8 +1537,8 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
                 if (is_up == ERR_OK) {
                     /* Check if endpoint actually changed */
                     uint32_t cur_ip_u32 = ip4_addr_get_u32(ip_2_ip4(&cur_ip));
-                    uint32_t new_ip_u32 = htonl(pkt->src_ip);
-                    if (cur_ip_u32 != new_ip_u32 || cur_port != pkt->src_port) {
+                    uint32_t new_ip_u32 = htonl(to_ip);
+                    if (cur_ip_u32 != new_ip_u32 || cur_port != to_port) {
                         /* Throughput-collapse fix (2026-05-24): peers behind
                          * carrier-grade NAT (here: dk-tailscale-lxc, observed
                          * port flipping every 30-60 s between :41641 and
@@ -1528,7 +1575,7 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
                                      p->hostname,
                                      (int)((cur_ip_u32 >> 0) & 0xFF), (int)((cur_ip_u32 >> 8) & 0xFF),
                                      (int)((cur_ip_u32 >> 16) & 0xFF), (int)((cur_ip_u32 >> 24) & 0xFF),
-                                     (int)cur_port, (int)pkt->src_port,
+                                     (int)cur_port, (int)to_port,
                                      (unsigned)last_rx_age_ms);
                         } else {
                             /* No data lately either -- still no reason for a
@@ -1547,17 +1594,17 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
                              * endpoint change. */
                             ESP_LOGD(TAG, "WG endpoint re-pointed to direct: %d.%d.%d.%d:%d for %s "
                                           "(last_rx=%ums, session kept)",
-                                     (int)((pkt->src_ip >> 24) & 0xFF), (int)((pkt->src_ip >> 16) & 0xFF),
-                                     (int)((pkt->src_ip >> 8) & 0xFF), (int)(pkt->src_ip & 0xFF),
-                                     (int)pkt->src_port, p->hostname,
+                                     (int)((to_ip >> 24) & 0xFF), (int)((to_ip >> 16) & 0xFF),
+                                     (int)((to_ip >> 8) & 0xFF), (int)(to_ip & 0xFF),
+                                     (int)to_port, p->hostname,
                                      (unsigned)last_rx_age_ms);
                         }
                     }
                 } else {
                     ESP_LOGD(TAG, "WG endpoint stored (no session): %d.%d.%d.%d:%d for %s",
-                             (int)((pkt->src_ip >> 24) & 0xFF), (int)((pkt->src_ip >> 16) & 0xFF),
-                             (int)((pkt->src_ip >> 8) & 0xFF), (int)(pkt->src_ip & 0xFF),
-                             (int)pkt->src_port, p->hostname);
+                             (int)((to_ip >> 24) & 0xFF), (int)((to_ip >> 16) & 0xFF),
+                             (int)((to_ip >> 8) & 0xFF), (int)(to_ip & 0xFF),
+                             (int)to_port, p->hostname);
                     /* Direct-path discovered but no WG session yet. Fire a one-shot
                      * handshake init via direct UDP, but rate-limit so a dropped or
                      * unanswered init gets another try every INITIAL_HANDSHAKE_RETRY_MS.
@@ -1574,7 +1621,7 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
                     if (first_try || retry_due) {
                         p->last_init_handshake_ms = now;
                         wireguardif_update_endpoint(netif, (u8_t)p->wg_peer_index,
-                                                     &ep_ip, pkt->src_port);
+                                                     &ep_ip, to_port);
                         wireguardif_connect(netif, (u8_t)p->wg_peer_index);
                         {
                             struct wireguard_device *dev = (struct wireguard_device *)netif->state;
@@ -1798,7 +1845,7 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
                 if (disco_has_udp_path(ml)) {
                     uint8_t ping_pkt[256];
                     size_t ping_len = 0;
-                    disco_build_ping(ml, peer_idx, ping_pkt, &ping_len);
+                    disco_build_ping(ml, peer_idx, ip, port, ping_pkt, &ping_len);
 
                     if (ping_len > 0) {
                         int ret = disco_udp_sendto(ml, ping_pkt, ping_len, ip, port);
@@ -2457,6 +2504,8 @@ static void disco_periodic_probes(microlink_t *ml) {
          * this gate every session-less peer was pinged every 3 s for ever
          * (esphome-tailscale#46, direction 3). */
         if (p->has_direct_path &&
+            /* esphome-tailcat: a ping earlier in this tick can be newer than 'now' */
+            p->last_ping_sent_ms <= now &&
             now - p->last_ping_sent_ms > ml->t_disco_heartbeat_ms) {
             bool session_up = false;
             if (ml->wg_netif && p->wg_peer_index >= 0) {
@@ -2464,7 +2513,17 @@ static void disco_periodic_probes(microlink_t *ml) {
                                                      (u8_t)p->wg_peer_index, NULL, NULL) == ERR_OK);
             }
             if (session_up) {
-                disco_send_ping_to_peer(ml, i, true);
+                /* esphome-tailcat: the heartbeat pings the best path only, as the reference
+                 * client heartbeats only bestAddr. One probe slot per peer per round. */
+                if (p->best_ip != 0 && p->best_port != 0) {
+                    uint8_t hb[256];
+                    size_t hb_len = 0;
+                    disco_build_ping(ml, i, p->best_ip, p->best_port, hb, &hb_len);
+                    if (hb_len > 0) disco_udp_sendto(ml, hb, hb_len, p->best_ip, p->best_port);
+                    p->last_ping_sent_ms = ml_get_time_ms();
+                } else {
+                    disco_send_ping_to_peer(ml, i, true);
+                }
             }
         }
     }

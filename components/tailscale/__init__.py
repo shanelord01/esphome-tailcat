@@ -140,7 +140,9 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_HOSTNAME, default=""): cv.string,
             cv.Optional(CONF_MAX_PEERS, default=16): cv.int_range(min=1, max=64),
             cv.Optional(CONF_LOGIN_SERVER, default=""): cv.string,
-            cv.Optional(CONF_DISABLE_TELEMETRY, default=False): cv.boolean,
+            # esphome-tailcat: telemetry is removed. The option is still accepted, and ignored,
+            # so existing configs keep validating.
+            cv.Optional(CONF_DISABLE_TELEMETRY): cv.boolean,
             # Measure every DERP region and adopt the fastest one instead of the
             # built-in default (region 4). Off by default: a home-region
             # change has to be announced to every peer, so it is disruptive. The
@@ -221,10 +223,9 @@ async def to_code(config):
         # in microlink's ml_tailcat.c.
         add_idf_sdkconfig_option("CONFIG_LWIP_HOOK_IP6_ROUTE_CUSTOM", True)
 
-    cg.add(var.set_telemetry_disabled(config[CONF_DISABLE_TELEMETRY]))
     cg.add(var.set_ipn_version(config[CONF_IPN_VERSION]))
-    # Telemetry POSTs over HTTPS via ESP-IDF's esp_http_client, which ESPHome
-    # excludes by default to save compile time — re-enable it. (TLS uses the
+    # The Tailcat region map fetch uses ESP-IDF's esp_http_client, which ESPHome
+    # excludes by default to save compile time: re-enable it. (TLS uses the
     # mbedtls certificate bundle already enabled below.)
     include_builtin_idf_component("esp_http_client")
 
@@ -259,7 +260,8 @@ async def to_code(config):
     add_idf_sdkconfig_option("CONFIG_SPIRAM_IGNORE_NOTFOUND", True)
     add_idf_sdkconfig_option("CONFIG_SPIRAM_MODE_OCT", True)
     add_idf_sdkconfig_option("CONFIG_SPIRAM_SPEED_80M", True)
-    add_idf_sdkconfig_option("CONFIG_LWIP_IP_FORWARD", True)
+    # esphome-tailcat: no CONFIG_LWIP_IP_FORWARD. This component never advertises routes, and with forwarding
+    # on, lwIP sent any tunnel packet not addressed to the device out to the LAN.
     add_idf_sdkconfig_option("CONFIG_LWIP_IPV6", True)
     add_idf_sdkconfig_option("CONFIG_LWIP_CHECK_THREAD_SAFETY", False)
     add_idf_sdkconfig_option("CONFIG_LWIP_MAX_SOCKETS", 24)

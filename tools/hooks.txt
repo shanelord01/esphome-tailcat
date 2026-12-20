@@ -2,21 +2,23 @@
 # path  markers  [text that must stay]
 # markers: how many 'esphome-tailcat' comments the file has. A rebase that drops a hook drops
 # its comment, and tools/check_hooks.py fails. Update the count when a hook is added or removed.
-components/tailscale/__init__.py  2
+components/tailscale/__init__.py  4
 components/tailscale/binary_sensor.py  1
 components/tailscale/button.py  3
 components/tailscale/tailscale.cpp  9
 components/tailscale/tailscale.h  8
 components/tailscale/text_sensor.py  1
 microlink/components/microlink/components/wireguard_lwip/src/wireguard.c  2
-microlink/components/microlink/components/wireguard_lwip/src/wireguard.h  3
-microlink/components/microlink/components/wireguard_lwip/src/wireguardif.c  4
-microlink/components/microlink/components/wireguard_lwip/src/wireguardif.h  2
+microlink/components/microlink/components/wireguard_lwip/src/wireguard.h  5
+microlink/components/microlink/components/wireguard_lwip/src/wireguardif.c  12
+microlink/components/microlink/components/wireguard_lwip/src/wireguardif.h  3
 microlink/components/microlink/include/microlink.h  7
-microlink/components/microlink/include/microlink_internal.h  10
-microlink/components/microlink/src/microlink.c  6
-microlink/components/microlink/src/ml_coord.c  4
-microlink/components/microlink/src/ml_derp.c  15
+microlink/components/microlink/include/microlink_internal.h  11
+microlink/components/microlink/src/microlink.c  7
+microlink/components/microlink/src/ml_coord.c  15
+microlink/components/microlink/src/ml_derp.c  20
 microlink/components/microlink/src/ml_netcheck.c  1
-microlink/components/microlink/src/ml_wg_mgr.c  20
-microlink/components/microlink/CMakeLists.txt  0  src/ml_tailcat.c src/ml_tailcat_wire.c src/ml_tailcat_region.c esp_http_client
+microlink/components/microlink/src/ml_peer_nvs.c  1
+microlink/components/microlink/src/ml_stun.c  1
+microlink/components/microlink/src/ml_wg_mgr.c  30
+microlink/components/microlink/CMakeLists.txt  0  src/ml_tailcat.c src/ml_tailcat_wire.c src/ml_tailcat_region.c src/ml_filter.c src/ml_filter_glue.c esp_http_client

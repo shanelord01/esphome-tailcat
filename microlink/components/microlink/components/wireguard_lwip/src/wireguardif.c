@@ -182,6 +182,43 @@ static int mask_prefix_len(uint32_t mask_hbo) {
 	return n;
 }
 
+#if LWIP_IPV4
+// esphome-tailcat: the longest allowed-IP prefix of peer that holds ipaddr (IPv4), or -1.
+static int peer_v4_prefix_for(const struct wireguard_peer *peer, const ip_addr_t *ipaddr) {
+	int best = -1;
+	for (int y = 0; y < WIREGUARD_MAX_SRC_IPS; y++) {
+		const struct wireguard_allowed_ip *aip = &peer->allowed_source_ips[y];
+		if (!aip->valid || !IP_IS_V4(&aip->ip)) continue;
+		if (!IP_ADDR_NETCMP_COMPAT(ipaddr, &aip->ip, &aip->mask)) continue;
+		int plen = mask_prefix_len(lwip_ntohl(ip4_addr_get_u32(ip_2_ip4(&aip->mask))));
+		if (plen > best) best = plen;
+	}
+	return best;
+}
+
+// esphome-tailcat: true when no other peer holds a longer allowed-IP prefix for src, the way
+// WireGuard's cryptokey routing picks one owner per address. Without it a peer with a wide
+// range (an exit node's 0.0.0.0/0, a subnet route) could send as another tailnet peer and be
+// judged by that peer's ACL rules.
+static bool peer_owns_v4_source(struct wireguard_device *device, const struct wireguard_peer *peer,
+                                const ip_addr_t *src) {
+	int mine = peer_v4_prefix_for(peer, src);
+	if (mine < 0) return false;
+	// A tailnet address (100.64.0.0/10) comes only from its own node: an exit or subnet route
+	// never carries one, and the node it names may be missing from this table (it is capped).
+	uint32_t s = lwip_ntohl(ip4_addr_get_u32(ip_2_ip4(src)));
+	if ((s & 0xFFC00000u) == 0x64400000u && mine != 32) return false;
+	for (int x = 0; x < WIREGUARD_MAX_PEERS; x++) {
+		const struct wireguard_peer *other = &device->peers[x];
+		if (other == peer || !other->valid || other->ipv6_only) continue;
+		// Ties pass: microlink can hold a stale peer with the same prefix for a while (a rotated
+		// node key, a moved subnet route), and dropping both would cut the node off.
+		if (peer_v4_prefix_for(other, src) > mine) return false;
+	}
+	return true;
+}
+#endif
+
 static struct wireguard_peer *peer_lookup_by_allowed_ip(struct wireguard_device *device, const ip_addr_t *ipaddr) {
 	/* Longest-prefix match across every peer's allowed_source_ips.
 	 *
@@ -198,6 +235,7 @@ static struct wireguard_peer *peer_lookup_by_allowed_ip(struct wireguard_device 
 	for (x = 0; x < WIREGUARD_MAX_PEERS; x++) {
 		struct wireguard_peer *tmp = &device->peers[x];
 		if (!tmp->valid) continue;
+		if (tmp->ipv6_only && IP_IS_V4(ipaddr)) continue;   // esphome-tailcat
 		for (y = 0; y < WIREGUARD_MAX_SRC_IPS; y++) {
 			struct wireguard_allowed_ip *aip = &tmp->allowed_source_ips[y];
 			if (!aip->valid) continue;
@@ -570,6 +608,12 @@ static err_t wireguardif_output(struct netif *netif, struct pbuf *q, const ip4_a
 		WG_DEBUG("[WG_OUTPUT] Found peer, peer_index=%d, valid=%d\n",
 		       (int)(peer - device->peers), peer->valid);
 	
+		// esphome-tailcat: let the tailnet packet filter see UDP the device sends
+		if (peer->identity == WIREGUARD_IDENTITY_DEVICE && device->ip4_out_note && q) {
+			u8_t head[80];
+			u16_t hn = pbuf_copy_partial(q, head, sizeof(head), 0);
+			device->ip4_out_note(head, hn, device->ip4_filter_ctx);
+		}
 		return wireguardif_output_to_peer(netif, q, ipaddr, peer);
 	} else {
 		WG_DEBUG("[WG_OUTPUT] NO PEER FOUND for %s! Dumping all peers:\n", ipaddr_ntoa(&addr));
@@ -752,7 +796,8 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 							// 4b. Otherwise, WireGuard checks to see if the source IP address of the plaintext inner-packet routes correspondingly in the cryptokey routing table
 							// Also check packet length!
 #if LWIP_IPV4
-							if (IPH_V(iphdr) == 4) {
+							// esphome-tailcat: an IPv6-only peer's IPv4 is dropped (dest_ok stays false)
+							if (IPH_V(iphdr) == 4 && !peer->ipv6_only) {
 								// Check SOURCE IP (where packet came from) against peer's allowed IPs
 								// This is cryptokey routing: verify the inner packet source matches
 								// what this peer is allowed to send as.
@@ -782,6 +827,21 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 								}
 								if (!dest_ok) {
 									WG_DEBUG("[WG_RX_IP] DROPPED: src IP not in peer's allowed_source_ips\n");
+								}
+								// esphome-tailcat: the tailnet's ACLs (ml_filter.h). The source must
+								// belong to this peer (longest prefix), since the ACLs go by source.
+								if (dest_ok && peer->identity == WIREGUARD_IDENTITY_DEVICE && device->ip4_in_filter &&
+								    !peer_owns_v4_source(device, peer, &src_ip)) {
+									dest_ok = false;
+									WG_DEBUG("[WG_RX_IP] DROPPED: src belongs to another peer\n");
+								}
+								if (dest_ok && peer->identity == WIREGUARD_IDENTITY_DEVICE && device->ip4_in_filter) {
+									u8_t head[80];   // 60-byte IPv4 header at most, then TCP's flags
+									u16_t hn = pbuf_copy_partial(pbuf, head, sizeof(head), 0);
+									if (!device->ip4_in_filter(head, hn, device->ip4_filter_ctx)) {
+										dest_ok = false;
+										WG_DEBUG("[WG_RX_IP] DROPPED: tailnet packet filter\n");
+									}
 								}
 							}
 #endif /* LWIP_IPV4 */
@@ -1352,6 +1412,7 @@ err_t wireguardif_add_allowed_ip(struct netif *netif, u8_t peer_index,
 	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
 	if (result == ERR_OK) {
 		if (!ip || !mask) return ERR_ARG;
+		if (peer->ipv6_only && IP_IS_V4(ip)) return ERR_ARG;   // esphome-tailcat
 		result = peer_add_ip(peer, *ip, *mask) ? ERR_OK : ERR_MEM;
 	}
 	return result;
@@ -1451,6 +1512,11 @@ err_t wireguardif_add_peer(struct netif *netif, struct wireguardif_peer *p, u8_t
 			} else {
 				result = ERR_MEM;
 			}
+		} else if (peer->identity != p->identity || peer->ipv6_only != p->ipv6_only) {
+			// esphome-tailcat: the key is already a peer of the other identity, or of the
+			// other address family. Refuse, so one key never serves both.
+			peer = NULL;
+			result = ERR_VAL;
 		} else {
 			result = ERR_OK;
 		}
@@ -1842,6 +1908,18 @@ err_t wireguardif_set_identity(struct netif *netif, const uint8_t *private_key) 
 	}
 	struct wireguard_device *device = (struct wireguard_device *)netif->state;
 	return wireguard_device_set_identity(device, private_key) ? ERR_OK : ERR_VAL;
+}
+
+void wireguardif_set_ip4_filter(struct netif *netif, wireguard_ip4_in_filter_fn in,
+                                wireguard_ip4_out_note_fn out, void *ctx) {
+	LWIP_ASSERT("netif != NULL", (netif != NULL));
+	LWIP_ASSERT("state != NULL", (netif->state != NULL));
+	struct wireguard_device *device = (struct wireguard_device *)netif->state;
+	if (device->valid) {
+		device->ip4_filter_ctx = ctx;
+		device->ip4_in_filter = in;
+		device->ip4_out_note = out;
+	}
 }
 
 void wireguardif_set_derp_output(struct netif *netif, wireguard_derp_output_fn fn, void *ctx) {

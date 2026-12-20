@@ -6,6 +6,9 @@ esp32:
   board: esp32-s3-devkitc-1
   framework:
     type: esp-idf
+    # The vendored microlink needs ESP-IDF 5 (it uses the IDF 5 json component). ESPHome
+    # 2026.12 defaults to ESP-IDF 6.
+    version: 5.5.7
 
 # Pull the tailscale component + all entities from the GitHub package.
 # This is exactly what an end user would do — guarantees the build output
@@ -13,7 +16,7 @@ esp32:
 # disables the default 1-day cache so dev flashes always see the latest main.
 packages:
   tailscale:
-    url: https://github.com/Csontikka/esphome-tailscale
+    url: https://github.com/shanelord01/esphome-tailcat
     ref: main
     refresh: always
     files:
@@ -70,10 +73,17 @@ logger:
   level: DEBUG
   hardware_uart: UART0
 
+# Your tailnet ACLs decide who reaches these ports. Keep the key and passwords anyway.
 api:
+  encryption:
+    key: !secret api_encryption_key
 
 web_server:
   port: 80
+  auth:
+    username: admin
+    password: !secret web_password
 
 ota:
   platform: esphome
+  password: !secret ota_password

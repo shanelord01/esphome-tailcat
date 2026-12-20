@@ -398,6 +398,7 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     /* esphome-tailcat: the tailnet relay (see ml_relay_t), then Tailcat's own keys, relay and
      * address. A Tailcat failure leaves the tailnet running (ml->tc stays NULL); without a
      * tailnet there is nothing left to run. */
+    ml_filter_init();   /* esphome-tailcat: the tailnet packet filter */
     ml_relay_init(&ml->derp_relay, ml, ML_RELAY_TAILNET, &ml->derp, ml->derp_tx_queue,
                   ml->events, ml->wg_public_key, ml->wg_private_key);
     if (ml->config.tailcat && ml_tailcat_init(ml) != ESP_OK) {

@@ -374,8 +374,11 @@ bool ml_stun_parse_response(const uint8_t *data, size_t len,
         return false;
     }
 
-    /* Check txid against IPv4 txid (IPv6 responses use separate parser) */
-    if (txid_v4_valid && memcmp(data + 8, txid_v4, 12) != 0) {
+    /* Check txid against IPv4 txid (IPv6 responses use separate parser).
+     * esphome-tailcat: always required. The txid is cleared once a response is taken, and
+     * a response with no probe outstanding used to be accepted: anyone who could send UDP
+     * to the disco socket could set the endpoint the device advertises. */
+    if (!txid_v4_valid || memcmp(data + 8, txid_v4, 12) != 0) {
         /* Could be an IPv6 response arriving on IPv4 queue — don't warn */
         ESP_LOGD(TAG, "STUN IPv4 txid mismatch (may be IPv6 response)");
         return false;

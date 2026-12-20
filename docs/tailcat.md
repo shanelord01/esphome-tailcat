@@ -112,6 +112,12 @@ Tailcat's tunnel is IPv6 only, MTU 1280. Addresses are `fd7a:115c:a1e0::/48` fol
 - **Relay.** Tailcat's relay certificate is always checked against ESP-IDF's common CA bundle
   (`derp_tls_verify` applies to the tailnet's relays only). The relay sees who talks to whom and
   how much, never the content.
+- **What you trust in tailcat.dev and the relay.** Without `derp_host`, the relay region comes
+  from `https://tailcat.dev/derpmap.json`. Whoever controls that file can move the device to
+  another region or to a relay they run. A relay operator sees who talks to whom, can drop
+  traffic, and can change the path an allowed client's traffic takes by replacing its disco key.
+  It cannot read the traffic or complete a handshake without the client's private key. Use
+  `derp_host` with a relay of your own to take tailcat.dev and the public relays out of this.
 
 ## Known gaps
 

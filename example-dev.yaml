@@ -214,12 +214,19 @@ logger:
   hardware_uart: UART0
   # ml_* log levels controlled by tailscale: debug_log option
 
+# Your tailnet ACLs decide who reaches these ports. Keep the key and passwords anyway.
 api:
+  encryption:
+    key: !secret api_encryption_key
 
 # Previously required task_log_buffer_size: 0 workaround — no longer needed
 # after commit a881549 resolved the timing race. Verified clean 2026-04-12.
 web_server:
   port: 80
+  auth:
+    username: admin
+    password: !secret web_password
 
 ota:
   platform: esphome
+  password: !secret ota_password

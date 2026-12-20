@@ -19,3 +19,7 @@ telemetry/.wrangler/
 # esphome-tailcat
 .DS_Store
 /build/
+
+# CI: example.yaml rewritten to build this checkout (.github/scripts/local_example.py)
+local-example.yaml
+local-package.yaml

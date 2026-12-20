@@ -345,10 +345,17 @@ static void dispatch_derp_frame(ml_relay_t *r, uint8_t frame_type,
         break;
 
     case DERP_FRAME_PING:
-        /* Echo ping data back as PONG directly (single-threaded, safe to write) */
-        if (payload && payload_len > 0) {
-            ESP_LOGD(TAG, "DERP PING received, sending PONG");
-            derp_write_frame(r, DERP_FRAME_PONG, payload, payload_len);
+        /* esphome-tailcat fix: this is the reader task, and the writer task may be inside
+         * mbedtls_ssl_write on the same session. The PONG goes on the writer's queue instead
+         * of being written here. A DERP ping carries 8 bytes; only those are echoed. */
+        if (payload && payload_len >= 8) {
+            uint8_t *echo = ml_psram_malloc(8);
+            if (echo) {
+                memcpy(echo, payload, 8);
+                ml_derp_tx_item_t item = { .data = echo, .len = 8, .frame_type = DERP_FRAME_PONG };
+                if (xQueueSend(r->tx_queue, &item, 0) != pdTRUE) free(echo);
+                else ESP_LOGD(TAG, "DERP PING received, PONG queued");
+            }
         }
         break;
 
@@ -393,9 +400,28 @@ static int poll_derp_read(ml_relay_t *r) {
         ESP_LOGW(TAG, "DERP header read returned %d (0x%04x)", n, n < 0 ? -n : 0);
         return n < 0 ? n : -1;   /* esphome-tailcat fix: 0 is end of stream, not "no data" */
     }
+    /* esphome-tailcat: one 5 s deadline for the whole frame (header, payload or skip), and
+     * each loop stops once the writer marks the session down, so the reader always parks
+     * well inside the writer's 6 s teardown wait. */
+    const uint64_t frame_start = ml_get_time_ms();
     if (n < 5) {
-        ESP_LOGW(TAG, "DERP partial header: got %d of 5 bytes", n);
-        return -1;
+        /* esphome-tailcat fix: a header split across TLS records is legal. Read the rest
+         * instead of dropping the connection. */
+        int got = n;
+        while (got < 5) {
+            if (!r->conn->connected || ml_get_time_ms() - frame_start > 5000) {
+                ESP_LOGW(TAG, "DERP partial header: got %d of 5 bytes", got);
+                return -1;
+            }
+            n = mbedtls_ssl_read(&r->conn->ssl, header + got, 5 - got);
+            if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE ||
+                n == MBEDTLS_ERR_SSL_TIMEOUT) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
+            if (n <= 0) return n < 0 ? n : -1;
+            got += n;
+        }
     }
 
     uint8_t frame_type = header[0];
@@ -415,16 +441,36 @@ static int poll_derp_read(ml_relay_t *r) {
         return -1;
     }
 
+    /* esphome-tailcat fix: a received packet larger than any tunnel or disco packet is read
+     * and dropped in small pieces, so another relay client cannot queue 64 KiB buffers. */
+    if (frame_type == DERP_FRAME_RECV_PACKET && len > 32 + ML_DERP_MAX_FRAME) {
+        uint8_t sink[256];
+        size_t skipped = 0;
+        while (skipped < len) {
+            if (!r->conn->connected || ml_get_time_ms() - frame_start > 5000) return -1;
+            size_t want = len - skipped < sizeof(sink) ? len - skipped : sizeof(sink);
+            n = mbedtls_ssl_read(&r->conn->ssl, sink, want);
+            if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE ||
+                n == MBEDTLS_ERR_SSL_TIMEOUT) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
+            if (n <= 0) return n < 0 ? n : -1;
+            skipped += (size_t)n;
+        }
+        ESP_LOGD(TAG, "DERP RecvPacket of %lu bytes dropped (too large)", (unsigned long)len);
+        return 1;
+    }
+
     /* Read frame payload - we already got the header so payload should follow.
      * Use longer timeout (2s) since we KNOW data is coming. */
     uint8_t *buf = ml_psram_malloc(len);
     if (!buf) return -1;
 
     size_t total_read = 0;
-    uint64_t payload_start = ml_get_time_ms();
     while (total_read < len) {
-        /* Safety timeout: 5 seconds for payload */
-        if (ml_get_time_ms() - payload_start > 5000) {
+        /* Safety timeout: 5 seconds for the frame (esphome-tailcat: from its first byte) */
+        if (!r->conn->connected || ml_get_time_ms() - frame_start > 5000) {
             ESP_LOGW(TAG, "DERP payload timeout at %d/%lu bytes",
                      (int)total_read, (unsigned long)len);
             free(buf);
