@@ -10,6 +10,8 @@ on:
       - 'example.yaml'
       - 'example-dev.yaml'
       - 'examples/**'
+      - '.github/workflows/validate.yml'
+      - '.github/scripts/**'
   pull_request:
     branches: [main]
     paths:
@@ -19,6 +21,8 @@ on:
       - 'example.yaml'
       - 'example-dev.yaml'
       - 'examples/**'
+      - '.github/workflows/validate.yml'
+      - '.github/scripts/**'
 
 jobs:
   validate:
@@ -40,14 +44,16 @@ jobs:
           tailscale_auth_key: "tskey-auth-dummy-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
           wifi_ssid: "DummySSID"
           wifi_password: "DummyPassword"
-          api_encryption_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          api_encryption_key: "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
           ota_password: "DummyPassword"
           web_password: "DummyPassword"
           tailcat_client_key: "nodekey:0000000000000000000000000000000000000000000000000000000000000001"
           EOF
 
-      - name: Validate example.yaml
-        run: esphome config example.yaml
+      - name: Validate example.yaml against this checkout
+        run: |
+          python3 -I .github/scripts/local_example.py "$GITHUB_WORKSPACE"
+          esphome config local-example.yaml
 
       - name: Validate examples/ against this checkout
         run: |
@@ -116,10 +122,12 @@ jobs:
           tailscale_auth_key: "tskey-auth-dummy-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
           wifi_ssid: "DummySSID"
           wifi_password: "DummyPassword"
-          api_encryption_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          api_encryption_key: "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
           ota_password: "DummyPassword"
           web_password: "DummyPassword"
           EOF
 
-      - name: Compile example.yaml
-        run: esphome compile example.yaml
+      - name: Compile example.yaml against this checkout
+        run: |
+          python3 -I .github/scripts/local_example.py "$GITHUB_WORKSPACE"
+          esphome compile local-example.yaml

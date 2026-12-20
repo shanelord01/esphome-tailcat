@@ -100,7 +100,7 @@ jobs:
           tailcat_client_key: "nodekey:0000000000000000000000000000000000000000000000000000000000000001"
           wifi_ssid: "DummySSID"
           wifi_password: "DummyPassword"
-          api_encryption_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          api_encryption_key: "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
           ota_password: "DummyPassword"
           web_password: "DummyPassword"
           EOF
