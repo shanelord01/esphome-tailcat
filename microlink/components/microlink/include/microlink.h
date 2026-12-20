@@ -75,6 +75,38 @@ typedef struct {
      * Tailscale's default. NULL = CONFIG_ML_ADVERTISE_ROUTES. The string
      * must stay valid until microlink_init() returns. */
     const char *advertise_routes;
+
+    /* esphome-tailcat: Tailcat server (https://github.com/tailscale/tailcat, wire format of
+     * v0.8.0), alone or beside the tailnet. Tailcat has its own node key, disco key and
+     * WireGuard pre-shared key in NVS, connects to one relay with that key, and prints its
+     * "tc..." address on the serial console. A client that holds the address sends a "meow"
+     * over the relay, is added as a peer (only if its node key is in tailcat_allow), and then
+     * reaches the unit's own services over IPv6. With an auth_key the tailnet runs too; with
+     * none Tailcat runs alone. See src/ml_tailcat.c.
+     *
+     * The relay: tailcat_derp_host names a relay of your own (put in the address, no map).
+     * Otherwise a region of https://tailcat.dev/derpmap.json is used: tailcat_region_id pins
+     * one, and 0 picks the nearest by latency once, when the identity is made, and keeps it
+     * (as `tailcat genkey --fixed-region`). Tailcat's relay connection always checks the
+     * relay's TLS certificate against the ESP-IDF bundle (derp_tls_verify is for the tailnet
+     * only), so an own relay needs a publicly trusted certificate. The map is fetched with
+     * esp_http_client, so the pick needs Wi-Fi or Ethernet, not the AT-socket modem path. */
+    /* esphome-tailcat: options of the ESPHome component. A zeroed config keeps upstream's
+     * behaviour for each. */
+    const char *ipn_version;        /* Hostinfo.IPNVersion (version.Long() shape), NULL = omit */
+    uint16_t preferred_derp_region; /* home DERP region, 0 = CONFIG_ML_DERP_REGION */
+    bool derp_tls_no_verify;        /* tailnet relay: skip the certificate check (own DERP) */
+    /* Pick the home region by measured latency (not ported yet: ignored, with a warning). */
+    bool netcheck_override_enabled;
+    uint32_t netcheck_override_threshold_ms;
+
+    bool tailcat;
+    const uint8_t (*tailcat_allow)[32];  /* allowed client node keys; required (none = no one) */
+    uint8_t tailcat_allow_count;
+    uint16_t tailcat_region_id;          /* tailcat.dev region to pin; 0 = pick once and keep */
+    const char *tailcat_derp_host;       /* own relay host name, NULL = tailcat.dev map */
+    const char *tailcat_derp_ipv4;       /* optional with tailcat_derp_host, put in the address */
+    uint16_t tailcat_derp_port;          /* with tailcat_derp_host; 0 = 443 */
 } microlink_config_t;
 
 /* Peer info (read-only snapshot) */
@@ -213,6 +245,56 @@ bool microlink_is_connected(const microlink_t *ml);
  * @return VPN IP in host byte order, 0 if not yet assigned
  */
 uint32_t microlink_get_vpn_ip(const microlink_t *ml);
+
+/* esphome-tailcat: for the ESPHome component. */
+/* Node key expiry (Unix seconds), 0 = none or not known yet. */
+int64_t microlink_get_key_expiry(const microlink_t *ml);
+/* True when only a new instance can recover (never set here: an expired key re-registers
+ * in place). */
+bool microlink_restart_requested(const microlink_t *ml);
+/* Control-connection out-of-memory streak, and whether the tailnet map is stale for lack
+ * of memory (small-RAM map handling is not ported yet: always 0 and false). */
+uint8_t microlink_get_ctrl_nomem_streak(const microlink_t *ml);
+bool microlink_map_stale(const microlink_t *ml);
+
+/* esphome-tailcat: Tailcat on only. Copies the unit's "tc..." address into out
+ * (NUL-terminated) and returns its length, or 0 before it is known or if out is too small
+ * (512 bytes is enough). The address contains the WireGuard pre-shared key: it is the
+ * capability to connect, so treat it as a secret (no logs that leave the unit). */
+size_t microlink_tailcat_address(const microlink_t *ml, char *out, size_t out_len);
+/* esphome-tailcat: true while the Tailcat relay is connected (false with Tailcat off). */
+bool microlink_tailcat_connected(const microlink_t *ml);
+
+/* esphome-tailcat: how Tailcat's relay region stands. */
+typedef enum {
+    MICROLINK_TC_REGION_PENDING = 0,  /* no region yet: the map fetch and pick are running */
+    MICROLINK_TC_REGION_OK,           /* in the map (or own relay) and connected, or not yet failed */
+    MICROLINK_TC_REGION_MISSING,      /* gone from the map; only a pinned region stays like this */
+    MICROLINK_TC_REGION_UNREACHABLE,  /* not connected for an hour while the map was reachable */
+} microlink_tailcat_region_state_t;
+
+typedef struct {
+    microlink_tailcat_region_state_t state;
+    uint16_t region_id;               /* 0 with an own relay (tailcat_derp_host) or none yet */
+    char region_code[8];              /* e.g. "sfo", "" if unknown */
+    bool connected;
+    bool can_repair;                  /* false when YAML pins the region or names the relay */
+} microlink_tailcat_status_t;
+
+/* esphome-tailcat: false with Tailcat off. Any task. */
+bool microlink_tailcat_status(const microlink_t *ml, microlink_tailcat_status_t *out);
+
+/* esphome-tailcat: move Tailcat to the nearest other region of the map. The keys and the
+ * allow list stay; the address changes (it names the region), so clients must be given the
+ * new one. Runs in the background; ESP_ERR_NOT_SUPPORTED when can_repair is false. The unit
+ * does this by itself only when its region is gone from the map. */
+esp_err_t microlink_tailcat_repair(microlink_t *ml);
+
+/* esphome-tailcat: erase Tailcat's keys and region from NVS, so the next start makes a new
+ * identity and address (every client must pair again). Call it with no microlink instance
+ * running. The tailnet's keys are not touched. */
+esp_err_t microlink_tailcat_forget_identity(void);
+
 
 /**
  * @brief Get the login URL of a pending interactive login

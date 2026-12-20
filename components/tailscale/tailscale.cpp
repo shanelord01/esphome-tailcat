@@ -263,7 +263,7 @@ void TailscaleComponent::start_microlink_() {
   // relays through it forever.
   config.netcheck_override_enabled = this->netcheck_override_;
   config.netcheck_override_threshold_ms = this->netcheck_override_threshold_ms_;
-  config.derp_tls_verify = this->derp_tls_verify_;
+  config.derp_tls_no_verify = !this->derp_tls_verify_;
   config.preferred_derp_region = this->derp_region_;
   // Hostinfo.IPNVersion: tailscale parses this as version.Long() ("x.y.z-t<hash>-g<hash>");
   // a value missing the hash suffix is silently not displayed, so accept a bare "1.98.9"

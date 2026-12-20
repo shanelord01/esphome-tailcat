@@ -6,6 +6,7 @@ from esphome.const import (
     STATE_CLASS_MEASUREMENT,
 )
 from esphome.components.esp32 import (
+    require_vfs_select,
     add_idf_component,
     add_idf_sdkconfig_option,
     include_builtin_idf_component,
@@ -224,6 +225,9 @@ async def to_code(config):
         add_idf_sdkconfig_option("CONFIG_LWIP_HOOK_IP6_ROUTE_CUSTOM", True)
 
     cg.add(var.set_ipn_version(config[CONF_IPN_VERSION]))
+    # microlink wakes its DERP I/O tasks through an eventfd in select(), which needs VFS
+    # select support (ESPHome turns it off unless a component asks for it).
+    require_vfs_select()
     # The Tailcat region map fetch uses ESP-IDF's esp_http_client, which ESPHome
     # excludes by default to save compile time: re-enable it. (TLS uses the
     # mbedtls certificate bundle already enabled below.)

@@ -22,6 +22,11 @@ set(SRCS
     "src/ml_at_validate.c"
     "src/ml_net_switch.c"
     "src/ml_config_httpd.c"
+    # esphome-tailcat: Tailcat server mode and the DERP latency probe it picks its region with
+    "src/ml_tailcat.c"
+    "src/ml_tailcat_wire.c"
+    "src/ml_tailcat_region.c"
+    "src/ml_netcheck.c"
 )
 
 # WireGuard (wireguard-lwip, BSD-3-Clause) is compiled as part of this
@@ -58,6 +63,7 @@ set(REQUIRES
     esp_driver_gpio
     esp_driver_tsens
     esp_http_server
+    esp_http_client   # esphome-tailcat: tailcat.dev's region map
     app_update
     esp_app_format
     vfs

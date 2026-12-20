@@ -1052,6 +1052,9 @@ static void add_hostinfo(microlink_t *ml, cJSON *root) {
     cJSON_AddStringToObject(hostinfo, "OS", ML_HOSTINFO_OS);
     cJSON_AddStringToObject(hostinfo, "OSVersion", "ESP-IDF");
     cJSON_AddStringToObject(hostinfo, "GoArch", "arm");
+    if (ml->config.ipn_version && ml->config.ipn_version[0]) {   /* esphome-tailcat */
+        cJSON_AddStringToObject(hostinfo, "IPNVersion", ml->config.ipn_version);
+    }
 
     cJSON *netinfo = cJSON_CreateObject();
     if (netinfo) {
@@ -1944,6 +1947,60 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
     }
 }
 
+/* esphome-tailcat: one DERPMap region object into *r. Used for the tailnet's map below and
+ * for tailcat.dev's map (ml_tailcat_region.c). */
+void ml_derp_region_from_json(ml_derp_region_t *r, const cJSON *region_obj) {
+    memset(r, 0, sizeof(*r));
+
+    cJSON *rid = cJSON_GetObjectItem(region_obj, "RegionID");
+    if (rid) r->region_id = (uint16_t)rid->valuedouble;
+
+    cJSON *rcode = cJSON_GetObjectItem(region_obj, "RegionCode");
+    if (rcode && rcode->valuestring) {
+        strncpy(r->code, rcode->valuestring, sizeof(r->code) - 1);
+    }
+
+    cJSON *avoid = cJSON_GetObjectItem(region_obj, "Avoid");
+    if (avoid && cJSON_IsTrue(avoid)) r->avoid = true;
+
+    /* Parse nodes */
+    cJSON *nodes = cJSON_GetObjectItem(region_obj, "Nodes");
+    if (nodes) {
+        cJSON *node_obj;
+        cJSON_ArrayForEach(node_obj, nodes) {
+            if (r->node_count >= ML_MAX_DERP_NODES) break;
+            ml_derp_node_t *n = &r->nodes[r->node_count];
+            memset(n, 0, sizeof(*n));
+
+            cJSON *hn = cJSON_GetObjectItem(node_obj, "HostName");
+            if (hn && hn->valuestring) {
+                strncpy(n->hostname, hn->valuestring, sizeof(n->hostname) - 1);
+            }
+
+            cJSON *ip4 = cJSON_GetObjectItem(node_obj, "IPv4");
+            if (ip4 && ip4->valuestring) {
+                strncpy(n->ipv4, ip4->valuestring, sizeof(n->ipv4) - 1);
+            }
+
+            cJSON *ip6 = cJSON_GetObjectItem(node_obj, "IPv6");
+            if (ip6 && ip6->valuestring) {
+                strncpy(n->ipv6, ip6->valuestring, sizeof(n->ipv6) - 1);
+            }
+
+            cJSON *sp = cJSON_GetObjectItem(node_obj, "STUNPort");
+            if (sp) n->stun_port = (uint16_t)sp->valuedouble;
+
+            cJSON *dp = cJSON_GetObjectItem(node_obj, "DERPPort");
+            if (dp) n->derp_port = (uint16_t)dp->valuedouble;
+
+            cJSON *so = cJSON_GetObjectItem(node_obj, "STUNOnly");
+            if (so && cJSON_IsTrue(so)) n->stun_only = true;
+
+            r->node_count++;
+        }
+    }
+}
+
 /* Shared parser that ingests the DERPMap (all regions and nodes) from a
  * MapResponse. Does nothing for MapResponses without a DERPMap (e.g.
  * incremental updates). Called from both the Stream=false one-shot fetch
@@ -1959,55 +2016,7 @@ static void parse_derp_map_from_map(microlink_t *ml, cJSON *map_json) {
     cJSON_ArrayForEach(region_obj, regions) {
         if (ml->derp_region_count >= ML_MAX_DERP_REGIONS) break;
         ml_derp_region_t *r = &ml->derp_regions[ml->derp_region_count];
-        memset(r, 0, sizeof(*r));
-
-        cJSON *rid = cJSON_GetObjectItem(region_obj, "RegionID");
-        if (rid) r->region_id = (uint16_t)rid->valuedouble;
-
-        cJSON *rcode = cJSON_GetObjectItem(region_obj, "RegionCode");
-        if (rcode && rcode->valuestring) {
-            strncpy(r->code, rcode->valuestring, sizeof(r->code) - 1);
-        }
-
-        cJSON *avoid = cJSON_GetObjectItem(region_obj, "Avoid");
-        if (avoid && cJSON_IsTrue(avoid)) r->avoid = true;
-
-        /* Parse nodes */
-        cJSON *nodes = cJSON_GetObjectItem(region_obj, "Nodes");
-        if (nodes) {
-            cJSON *node_obj;
-            cJSON_ArrayForEach(node_obj, nodes) {
-                if (r->node_count >= ML_MAX_DERP_NODES) break;
-                ml_derp_node_t *n = &r->nodes[r->node_count];
-                memset(n, 0, sizeof(*n));
-
-                cJSON *hn = cJSON_GetObjectItem(node_obj, "HostName");
-                if (hn && hn->valuestring) {
-                    strncpy(n->hostname, hn->valuestring, sizeof(n->hostname) - 1);
-                }
-
-                cJSON *ip4 = cJSON_GetObjectItem(node_obj, "IPv4");
-                if (ip4 && ip4->valuestring) {
-                    strncpy(n->ipv4, ip4->valuestring, sizeof(n->ipv4) - 1);
-                }
-
-                cJSON *ip6 = cJSON_GetObjectItem(node_obj, "IPv6");
-                if (ip6 && ip6->valuestring) {
-                    strncpy(n->ipv6, ip6->valuestring, sizeof(n->ipv6) - 1);
-                }
-
-                cJSON *sp = cJSON_GetObjectItem(node_obj, "STUNPort");
-                if (sp) n->stun_port = (uint16_t)sp->valuedouble;
-
-                cJSON *dp = cJSON_GetObjectItem(node_obj, "DERPPort");
-                if (dp) n->derp_port = (uint16_t)dp->valuedouble;
-
-                cJSON *so = cJSON_GetObjectItem(node_obj, "STUNOnly");
-                if (so && cJSON_IsTrue(so)) n->stun_only = true;
-
-                r->node_count++;
-            }
-        }
+        ml_derp_region_from_json(r, region_obj);   /* esphome-tailcat: shared with Tailcat */
 
         ESP_LOGI(TAG, "  DERP region %d (%s): %d nodes%s",
                  r->region_id, r->code, r->node_count,
@@ -3019,6 +3028,14 @@ void ml_coord_task(void *arg) {
             ESP_LOGI(TAG, "Shutdown requested before WiFi, exiting");
             ml_task_exit(ml, ML_TASK_BIT_COORD);
         }
+    }
+
+    /* esphome-tailcat: Tailcat alone has no control plane. ml_tailcat_coord_run keeps
+     * Tailcat's relay and STUN going, and returns on shutdown. */
+    if (!ml_tailnet_enabled(ml)) {
+        ml_tailcat_coord_run(ml);
+        ESP_LOGI(TAG, "Coord task exiting (Tailcat)");
+        ml_task_exit(ml, ML_TASK_BIT_COORD);
     }
 
     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {

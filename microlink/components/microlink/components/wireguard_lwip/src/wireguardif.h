@@ -71,6 +71,13 @@ struct wireguardif_peer {
 	ip_addr_t endpoint_ip;
 	u16_t endport_port;
 	u16_t keep_alive;
+
+	// esphome-tailcat: the local identity this peer talks to (0 = the device key, 1 = the key
+	// set with wireguardif_set_identity), and IPv6 only (the peer gets no IPv4 allowed IP, so
+	// the 0.0.0.0/0 default never applies and IPv4 from it fails the source check).
+	// wireguardif_peer_init sets 0 and false.
+	uint8_t identity;
+	bool ipv6_only;
 };
 
 #define WIREGUARDIF_INVALID_INDEX (0xFF)
@@ -149,6 +156,13 @@ err_t wireguardif_peer_is_up(struct netif *netif, u8_t peer_index, ip_addr_t *cu
 void wireguardif_set_derp_output(struct netif *netif, wireguard_derp_output_fn fn, void *ctx);
 
 // Install an IP packet filter (call once, before traffic flows).
+// esphome-tailcat: give the device a second static key (identity 1), so peers of a second
+// network use their own key on the same interface and UDP socket. A handshake goes to the
+// identity whose mac1 matches. ERR_VAL when the key is invalid, equals the device key, or a
+// peer already uses identity 1. Call it before the interface receives anything.
+err_t wireguardif_set_identity(struct netif *netif, const uint8_t *private_key);
+
+// esphome-tailcat: the filter below applies to peers of the device identity only.
 void wireguardif_set_ip_filter(struct netif *netif, wireguard_ip_filter_fn rx_allow,
                                wireguard_ip_note_fn tx_note, void *ctx);
 

@@ -32,6 +32,8 @@
 #endif
 #include "arch/sys_arch.h" /* sys_thread_tcpip() - detects whether we're already on tcpip_thread */
 #include "nacl_box.h"
+#include "ml_tailcat.h"        /* esphome-tailcat */
+#include "ml_tailcat_wire.h"
 #include "wireguardif.h"
 #include "wireguard.h"
 #include "wireguard-filter.h"
@@ -160,7 +162,10 @@ static int disco_udp_sendto(microlink_t *ml, const uint8_t *data, size_t len,
 static err_t wg_derp_output_cb(const uint8_t *peer_public_key,
                                 const uint8_t *data, size_t len, void *ctx) {
     microlink_t *ml = (microlink_t *)ctx;
-    if (!ml || !ml->derp.connected) {
+    /* esphome-tailcat: check the relay this peer's packets go out on (the tailnet's or
+     * Tailcat's), not always the tailnet's. */
+    ml_relay_t *relay = ml ? ml_relay_for_key(ml, peer_public_key) : NULL;
+    if (!relay || !relay->conn->connected) {
         ESP_LOGW(TAG, "DERP output cb: not connected, dropping %d bytes", (int)len);
         return ERR_CONN;
     }
@@ -339,6 +344,7 @@ typedef struct {
     bool napt_failed;
     bool ip6;           /* exit node: tailnet IPv6 address + NAT66 */
     uint8_t ip6addr[16];
+    const uint8_t *tc_ip6;  /* esphome-tailcat: Tailcat's tunnel address, NULL when off */
 } wg_netif_up_ctx_t;
 
 static void wg_netif_bring_up_in_tcpip(void *arg) {
@@ -347,6 +353,20 @@ static void wg_netif_bring_up_in_tcpip(void *arg) {
     netif_list = ctx->netif;
     netif_set_up(ctx->netif);
     netif_set_link_up(ctx->netif);
+    if (ctx->tc_ip6) {
+        /* esphome-tailcat: Tailcat's tunnel address (a static /128, PREFERRED at once: no
+         * link to run duplicate address detection on) and the IPv6 route hook's netif. Set
+         * directly, as below: netif_ip6_addr_set_state() would run esp_netif's callback,
+         * which takes netif->state for an esp_netif. */
+        ip6_addr_t a;
+        memset(&a, 0, sizeof(a));
+        memcpy(a.addr, ctx->tc_ip6, 16);
+        s8_t i = -1;
+        if (netif_add_ip6_address(ctx->netif, &a, &i) == ERR_OK && i >= 0) {
+            ctx->netif->ip6_addr_state[i] = IP6_ADDR_PREFERRED;
+        }
+        ml_tailcat_set_route_netif(ctx->netif);
+    }
 #if IP_NAPT
     /* lwIP translates forwarded packets whose *input* netif has NAPT on:
      * tailnet traffic for an advertised route leaves the LAN interface
@@ -414,6 +434,7 @@ typedef struct {
 static void wg_netif_remove_in_tcpip(void *arg) {
     wg_netif_down_ctx_t *ctx = (wg_netif_down_ctx_t *)arg;
     struct netif *netif = ctx->netif;
+    ml_tailcat_set_route_netif(NULL);   /* esphome-tailcat: route hook stops pointing at it */
 #ifdef CONFIG_ML_ROUTER_IPV6
     ml_nat66_attach(NULL, NULL);
 #endif
@@ -606,8 +627,28 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
         return ESP_FAIL;
     }
 
-    /* Set IP addresses: our VPN IP (or temporary until we get one) */
-    if (ml->vpn_ip != 0) {
+    /* esphome-tailcat: Tailcat's node key as the device's second identity, before the
+     * interface is linked into lwIP or receives anything (see wireguardif_set_identity).
+     * Without it no Tailcat handshake can complete, so Tailcat clients are refused
+     * (add_peer). */
+    if (ml->tc) {
+        err_t id_err = wireguardif_set_identity(netif, ml->tc->wg_private);
+        ml->tc->identity_ok = (id_err == ERR_OK);
+        if (!ml->tc->identity_ok) {
+            ESP_LOGE(TAG, "Tailcat: WireGuard refused the Tailcat identity (%d)", (int)id_err);
+        }
+        /* The netif is linked in by hand (not netif_add), so mtu6 would stay 0 until the
+         * first link-down; Tailcat's IPv6 output and TCP MSS use it. */
+        netif->mtu6 = netif->mtu;
+    }
+
+    /* Set IP addresses: our VPN IP (or temporary until we get one).
+     * esphome-tailcat: Tailcat alone has no IPv4 at all (0.0.0.0, so no IPv4 route ever
+     * picks this netif). */
+    const bool no_tailnet = !ml_tailnet_enabled(ml);
+    if (no_tailnet) {
+        IP4_ADDR(&netif->ip_addr.u_addr.ip4, 0, 0, 0, 0);
+    } else if (ml->vpn_ip != 0) {
         uint8_t a = (ml->vpn_ip >> 24) & 0xFF;
         uint8_t b = (ml->vpn_ip >> 16) & 0xFF;
         uint8_t c = (ml->vpn_ip >> 8) & 0xFF;
@@ -616,7 +657,11 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     } else {
         IP4_ADDR(&netif->ip_addr.u_addr.ip4, 100, 64, 0, 1);  /* temp */
     }
-    IP4_ADDR(&netif->netmask.u_addr.ip4, 255, 192, 0, 0);     /* /10 */
+    if (no_tailnet) {
+        IP4_ADDR(&netif->netmask.u_addr.ip4, 0, 0, 0, 0);
+    } else {
+        IP4_ADDR(&netif->netmask.u_addr.ip4, 255, 192, 0, 0); /* /10 */
+    }
     IP4_ADDR(&netif->gw.u_addr.ip4, 0, 0, 0, 0);
 
     /* Use tcpip_input so decrypted packets are posted to the TCPIP thread.
@@ -629,7 +674,8 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
      * which wants init callback) - see wg_netif_bring_up_in_tcpip() above. */
     {
         wg_netif_up_ctx_t ctx = { .netif = netif, .done = xSemaphoreCreateBinary(),
-                                  .napt = ml->route_count > 0, .napt_failed = false };
+                                  .napt = ml->route_count > 0, .napt_failed = false,
+                                  .tc_ip6 = ml->tc ? ml->tc->ip6 : NULL };
 #ifdef CONFIG_ML_ROUTER_IPV6
         if (v6fwd_active(ml)) {
             ctx.ip6 = true;
@@ -766,18 +812,42 @@ static void wg_update_vpn_ip(microlink_t *ml) {
  * Peer Management (owned exclusively by this task)
  * ========================================================================== */
 
-static int find_peer_by_key(microlink_t *ml, const uint8_t *pubkey) {
+/* esphome-tailcat: keys only match within one kind, so a tailnet update never touches a
+ * Tailcat client and the reverse. */
+static int find_peer_by_key_kind(microlink_t *ml, const uint8_t *pubkey, uint8_t kind) {
     for (int i = 0; i < ml->peer_count; i++) {
-        if (ml->peers[i].active && memcmp(ml->peers[i].public_key, pubkey, 32) == 0) {
+        if (ml->peers[i].active && ml->peers[i].kind == kind &&
+            memcmp(ml->peers[i].public_key, pubkey, 32) == 0) {
             return i;
         }
     }
     return -1;
 }
 
+static int find_peer_by_key(microlink_t *ml, const uint8_t *pubkey) {
+    return find_peer_by_key_kind(ml, pubkey, ML_PEER_KIND_TAILNET);
+}
+
+/* esphome-tailcat: our own keys as a peer of this kind sees them. */
+static bool peer_is_tailcat(const microlink_t *ml, const ml_peer_t *p) {
+    return p->kind == ML_PEER_KIND_TAILCAT && ml->tc;
+}
+static const uint8_t *own_node_public(const microlink_t *ml, const ml_peer_t *p) {
+    return peer_is_tailcat(ml, p) ? ml->tc->wg_public : ml->wg_public_key;
+}
+static const uint8_t *own_disco_public(const microlink_t *ml, const ml_peer_t *p) {
+    return peer_is_tailcat(ml, p) ? ml->tc->disco_public : ml->disco_public_key;
+}
+static const uint8_t *own_disco_private(const microlink_t *ml, const ml_peer_t *p) {
+    return peer_is_tailcat(ml, p) ? ml->tc->disco_private : ml->disco_private_key;
+}
+
+/* esphome-tailcat: tailnet peers only. A Tailcat client's internal ID is not an address,
+ * and a tailnet with custom prefixes could use the same number. */
 static int find_peer_by_ip(microlink_t *ml, uint32_t vpn_ip) {
     for (int i = 0; i < ml->peer_count; i++) {
-        if (ml->peers[i].active && ml->peers[i].vpn_ip == vpn_ip) {
+        if (ml->peers[i].active && ml->peers[i].kind == ML_PEER_KIND_TAILNET &&
+            ml->peers[i].vpn_ip == vpn_ip) {
             return i;
         }
     }
@@ -796,7 +866,8 @@ static int find_peer_by_disco_key(microlink_t *ml, const uint8_t *disco_key) {
 static int find_peer_by_node_id(microlink_t *ml, int64_t node_id) {
     if (node_id == 0) return -1;
     for (int i = 0; i < ml->peer_count; i++) {
-        if (ml->peers[i].active && ml->peers[i].node_id == node_id) {
+        if (ml->peers[i].active && ml->peers[i].kind == ML_PEER_KIND_TAILNET &&   /* esphome-tailcat */
+            ml->peers[i].node_id == node_id) {
             return i;
         }
     }
@@ -837,12 +908,33 @@ static void remove_peer_idx(microlink_t *ml, int idx);
 static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Peer allowlist filter: don't waste WG slots on non-allowed peers.
      * Still process updates for existing peers (they may become allowed later). */
-    if (!ml_config_peer_is_allowed(ml->config_httpd, update->vpn_ip)) {
+    /* esphome-tailcat: the tailnet allow list is about tailnet addresses; Tailcat clients have
+     * their own (config.tailcat_allow, checked on meow). */
+    if (update->kind == ML_PEER_KIND_TAILNET &&
+        !ml_config_peer_is_allowed(ml->config_httpd, update->vpn_ip)) {
         return -1;  /* Silently skip — peer not in allowlist */
+    }
+    /* esphome-tailcat: a Tailcat client needs the Tailcat identity to answer with. */
+    if (update->kind == ML_PEER_KIND_TAILCAT && !(ml->tc && ml->tc->identity_ok)) {
+        return -1;
+    }
+
+    /* esphome-tailcat: a node or disco key an active peer of the other kind holds is refused,
+     * so one key never serves both identities and disco lookups by key stay unambiguous (the
+     * meow handler checks the other direction). */
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        const ml_peer_t *o = &ml->peers[i];
+        if (o->active && o->kind != update->kind &&
+            (memcmp(o->public_key, update->public_key, 32) == 0 ||
+             (update->disco_valid && memcmp(o->disco_key, update->disco_key, 32) == 0))) {
+            ESP_LOGW(TAG, "Peer %s: key already used by a %s peer, not added", update->hostname,
+                     o->kind == ML_PEER_KIND_TAILCAT ? "Tailcat" : "tailnet");
+            return -1;
+        }
     }
 
     /* Check if peer already exists */
-    int idx = find_peer_by_key(ml, update->public_key);
+    int idx = find_peer_by_key_kind(ml, update->public_key, update->kind);
     if (idx >= 0) {
         ml_peer_t *e = &ml->peers[idx];
         /* Fast path only for a peer that is already installed in WireGuard.
@@ -879,7 +971,8 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
             }
             wg_peer_sync_ip6(ml, e);
             if (merge_endpoints(e, update)) persist = true;
-            if (persist) ml_peer_nvs_save(e);   /* only write flash when something changed */
+            /* only write flash when something changed; never a Tailcat client (esphome-tailcat) */
+            if (persist && e->kind == ML_PEER_KIND_TAILNET) ml_peer_nvs_save(e);
             ESP_LOGD(TAG, "Refreshed peer %s (idx=%d)", e->hostname, idx);
             return idx;
         }
@@ -914,14 +1007,25 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
                 break;
             }
         }
+        /* esphome-tailcat: tailnet peers leave ml_tailcat_reserved_slots() free for Tailcat
+         * clients, so a large tailnet cannot lock the app out. */
+        if (idx >= 0 && update->kind == ML_PEER_KIND_TAILNET) {
+            int tailnet = 0;
+            for (int i = 0; i < ML_MAX_PEERS; i++) {
+                if (ml->peers[i].active && ml->peers[i].kind == ML_PEER_KIND_TAILNET) tailnet++;
+            }
+            if (tailnet >= ML_MAX_PEERS - ml_tailcat_reserved_slots(ml)) idx = -1;
+        }
 
         /* Peer table full — evict LRU non-priority peer if incoming peer is priority */
-        if (idx < 0 && ml->config.priority_peer_ip != 0 &&
+        if (idx < 0 && update->kind == ML_PEER_KIND_TAILNET &&   /* esphome-tailcat */
+            ml->config.priority_peer_ip != 0 &&
             update->vpn_ip == ml->config.priority_peer_ip) {
             uint64_t oldest_ms = UINT64_MAX;
             int evict_idx = -1;
             for (int i = 0; i < ML_MAX_PEERS; i++) {
                 if (!ml->peers[i].active) continue;
+                if (ml->peers[i].kind != ML_PEER_KIND_TAILNET) continue;   /* esphome-tailcat */
                 if (ml->peers[i].vpn_ip == ml->config.priority_peer_ip) continue;
                 uint64_t last_activity = ml->peers[i].last_send_ms;
                 if (ml->peers[i].last_pong_recv_ms > last_activity)
@@ -947,12 +1051,14 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         /* Table full: an ONLINE peer may replace an OFFLINE one that has no
          * WireGuard session (e.g. expired or long-gone nodes), so stale
          * entries can't lock out live devices. */
-        if (idx < 0 && update->online_valid && update->online) {
+        if (idx < 0 && update->kind == ML_PEER_KIND_TAILNET &&   /* esphome-tailcat */
+            update->online_valid && update->online) {
             struct wireguard_device *dev = ml->wg_netif ?
                 (struct wireguard_device *)((struct netif *)ml->wg_netif)->state : NULL;
             for (int i = 0; i < ML_MAX_PEERS; i++) {
                 ml_peer_t *c = &ml->peers[i];
                 if (!c->active || c->online) continue;
+                if (c->kind != ML_PEER_KIND_TAILNET) continue;   /* esphome-tailcat */
                 if (ml->config.priority_peer_ip != 0 && c->vpn_ip == ml->config.priority_peer_ip) continue;
                 bool has_session = dev && c->wg_peer_index >= 0 && c->wg_peer_index < WIREGUARD_MAX_PEERS &&
                                    (dev->peers[c->wg_peer_index].curr_keypair.valid ||
@@ -978,6 +1084,14 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     }
 
     ml_peer_t *p = &ml->peers[idx];
+    /* esphome-tailcat: other tasks read key, kind and active (ml_relay_for_key). The key and
+     * kind change together under the lock, and the slot becomes active only once every field
+     * is set. The lock is a no-op without Tailcat. */
+    ml_tailcat_keys_lock(ml);
+    p->active = false;
+    p->kind = update->kind;
+    memcpy(p->public_key, update->public_key, 32);
+    ml_tailcat_keys_unlock(ml);
     p->node_id = update->node_id;
     p->netmap_gen = update->netmap_gen;
     p->vpn_ip = update->vpn_ip;
@@ -989,7 +1103,6 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     strncpy(p->hostname, update->hostname, sizeof(p->hostname) - 1);
     p->hostname[sizeof(p->hostname) - 1] = '\0';
     p->derp_region = update->derp_region;
-    p->active = true;
     p->online = update->online;
 
     /* Copy endpoints. New peer, so nothing to preserve - every entry starts
@@ -1017,6 +1130,9 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     p->last_full_ping_ms = 0;
     p->wg_peer_index = -1;
     p->last_hs_kick_ms = 0;
+    ml_tailcat_keys_lock(ml);   /* esphome-tailcat: active last, once every field is set */
+    p->active = true;
+    ml_tailcat_keys_unlock(ml);
 
     char ip_str[16];
     microlink_ip_to_str(update->vpn_ip, ip_str);
@@ -1037,7 +1153,13 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         wireguardif_peer_init(&wg_peer);
 
         wg_peer.public_key = peer_b64;
-        wg_peer.preshared_key = NULL;
+        /* esphome-tailcat: a Tailcat client talks to the Tailcat identity, IPv6 only, with the
+         * pre-shared key every client shares (it is in the address). add_peer refuses one
+         * when the identity is not set. */
+        const bool tc_peer = peer_is_tailcat(ml, p);
+        wg_peer.preshared_key = tc_peer ? ml->tc->psk : NULL;
+        wg_peer.identity = tc_peer ? WIREGUARD_IDENTITY_SECOND : WIREGUARD_IDENTITY_DEVICE;
+        wg_peer.ipv6_only = tc_peer;
 
         /* Allowed IP: PEER's VPN IP
          * wireguard-lwip uses allowed_ip for TWO purposes:
@@ -1079,6 +1201,23 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         u8_t wg_peer_idx = WIREGUARDIF_INVALID_INDEX;
         err_t wg_err = wireguardif_add_peer(netif, &wg_peer, &wg_peer_idx);
 
+        if (wg_err == ERR_OK && wg_peer_idx != WIREGUARDIF_INVALID_INDEX && tc_peer) {
+            /* esphome-tailcat: the client's tunnel address (/128), the only source it may use
+             * and the only destination routed to it. */
+            ip_addr_t a6, m6;
+            IP_SET_TYPE_VAL(a6, IPADDR_TYPE_V6);
+            IP_SET_TYPE_VAL(m6, IPADDR_TYPE_V6);
+            memset(ip_2_ip6(&a6), 0, sizeof(ip6_addr_t));
+            memset(ip_2_ip6(&m6), 0, sizeof(ip6_addr_t));
+            ml_tc_addr_for_key(p->public_key, (uint8_t *)ip_2_ip6(&a6)->addr);
+            memset(ip_2_ip6(&m6)->addr, 0xFF, 16);
+            err_t e6 = wireguardif_add_allowed_ip(netif, wg_peer_idx, &a6, &m6);
+            if (e6 != ERR_OK) {
+                ESP_LOGW(TAG, "Tailcat peer IPv6 address refused (%d)", (int)e6);
+                wireguardif_remove_peer(netif, wg_peer_idx);
+                wg_err = e6;
+            }
+        }
         if (wg_err == ERR_OK && wg_peer_idx != WIREGUARDIF_INVALID_INDEX) {
             p->wg_peer_index = wg_peer_idx;
             wg_peer_sync_ip6(ml, p);
@@ -1106,6 +1245,13 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
             ESP_LOGW(TAG, "wireguardif_add_peer failed: %d", wg_err);
             p->wg_peer_index = -1;
         }
+    }
+
+    /* esphome-tailcat: a Tailcat client is never cached (it comes back by meowing, and a
+     * cached one would skip the allow-list check), and it hears from us only after "meowed"
+     * (tailcat_handle_meow sends the CallMeMaybe). */
+    if (p->kind == ML_PEER_KIND_TAILCAT) {
+        goto notify;
     }
 
     /* Persist to NVS for fast boot next time */
@@ -1137,8 +1283,10 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         }
     }
 
-    /* Notify app via callback */
-    if (ml->peer_cb) {
+notify:
+    /* Notify app via callback. esphome-tailcat: not for a Tailcat client WireGuard refused
+     * (tailcat_handle_meow sets it inactive again). */
+    if (ml->peer_cb && !(p->kind == ML_PEER_KIND_TAILCAT && p->wg_peer_index < 0)) {
         microlink_peer_info_t info = {
             .vpn_ip = p->vpn_ip,
             .online = p->online,
@@ -1159,7 +1307,7 @@ static void remove_peer_idx(microlink_t *ml, int idx) {
         wireguardif_remove_peer((struct netif *)ml->wg_netif, (u8_t)p->wg_peer_index);
     }
     p->wg_peer_index = -1;
-    ml_peer_nvs_remove(p->public_key);
+    if (p->kind == ML_PEER_KIND_TAILNET) ml_peer_nvs_remove(p->public_key);   /* esphome-tailcat */
 
     /* Pending probes keep a peer index; don't let a late pong for this peer
      * update whichever peer reuses the slot. */
@@ -1173,7 +1321,9 @@ static void remove_peer_idx(microlink_t *ml, int idx) {
     microlink_ip_to_str(p->vpn_ip, ip_str);
     ESP_LOGI(TAG, "Peer removed: %s (%s)", p->hostname, ip_str);
 
+    ml_tailcat_keys_lock(ml);   /* esphome-tailcat: key, kind and active change together */
     memset(p, 0, sizeof(*p));
+    ml_tailcat_keys_unlock(ml);
     p->wg_peer_index = -1;
 
     /* Compact peer_count */
@@ -1231,7 +1381,11 @@ static void patch_peer(microlink_t *ml, const ml_peer_update_t *update) {
         return;
     }
 
-    if (update->disco_valid && memcmp(p->disco_key, update->disco_key, 32) != 0) {
+    int disco_holder = update->disco_valid ? find_peer_by_disco_key(ml, update->disco_key) : -1;
+    if (disco_holder >= 0 && ml->peers[disco_holder].kind != p->kind) {   /* esphome-tailcat */
+        ESP_LOGW(TAG, "Peer %d: disco key held by a %s peer, ignored", idx,
+                 ml->peers[disco_holder].kind == ML_PEER_KIND_TAILCAT ? "Tailcat" : "tailnet");
+    } else if (update->disco_valid && memcmp(p->disco_key, update->disco_key, 32) != 0) {
         memcpy(p->disco_key, update->disco_key, 32);
         p->has_direct_path = false;
         p->trust_until_ms = 0;
@@ -1252,7 +1406,9 @@ static void patch_peer(microlink_t *ml, const ml_peer_update_t *update) {
 static void sweep_stale_peers(microlink_t *ml, uint32_t gen) {
     int removed = 0;
     for (int i = 0; i < ml->peer_count; i++) {
-        if (ml->peers[i].active && ml->peers[i].netmap_gen != gen) {
+        /* esphome-tailcat: Tailcat clients are not in the tailnet's netmap */
+        if (ml->peers[i].active && ml->peers[i].kind == ML_PEER_KIND_TAILNET &&
+            ml->peers[i].netmap_gen != gen) {
             remove_peer_idx(ml, i);
             removed++;
         }
@@ -1366,7 +1522,7 @@ static void disco_build_ping(microlink_t *ml, int peer_idx, uint32_t round,
     uint8_t txid[DISCO_TXID_LEN];
     esp_fill_random(txid, DISCO_TXID_LEN);
     memcpy(plaintext + 2, txid, DISCO_TXID_LEN);
-    memcpy(plaintext + 14, ml->wg_public_key, 32);
+    memcpy(plaintext + 14, own_node_public(ml, p), 32);   /* esphome-tailcat */
 
     /* Generate random nonce */
     uint8_t nonce[DISCO_NONCE_LEN];
@@ -1375,14 +1531,14 @@ static void disco_build_ping(microlink_t *ml, int peer_idx, uint32_t round,
     /* Encrypt with NaCl box: our disco private key -> peer's disco public key */
     uint8_t ciphertext[46 + NACL_BOX_MACBYTES];
     uint8_t disco_shared[32];
-    nacl_box_shared_get(disco_shared, p->disco_key, ml->disco_private_key);
+    nacl_box_shared_get(disco_shared, p->disco_key, own_disco_private(ml, p));
     nacl_box_afternm(ciphertext, plaintext, sizeof(plaintext), nonce,
                      disco_shared);
 
     /* Build packet: magic(6) + our_disco_pubkey(32) + nonce(24) + ciphertext(62) = 124 bytes */
     size_t pos = 0;
     memcpy(out + pos, DISCO_MAGIC, 6); pos += 6;
-    memcpy(out + pos, ml->disco_public_key, 32); pos += 32;
+    memcpy(out + pos, own_disco_public(ml, p), 32); pos += 32;
     memcpy(out + pos, nonce, DISCO_NONCE_LEN); pos += DISCO_NONCE_LEN;
     memcpy(out + pos, ciphertext, sizeof(ciphertext)); pos += sizeof(ciphertext);
     *out_len = pos;
@@ -1449,14 +1605,14 @@ static void disco_build_pong(microlink_t *ml, int peer_idx,
     /* Encrypt */
     uint8_t ciphertext[32 + NACL_BOX_MACBYTES];
     uint8_t disco_shared[32];
-    nacl_box_shared_get(disco_shared, p->disco_key, ml->disco_private_key);
+    nacl_box_shared_get(disco_shared, p->disco_key, own_disco_private(ml, p));
     nacl_box_afternm(ciphertext, plaintext, sizeof(plaintext), nonce,
                      disco_shared);
 
     /* Build packet */
     size_t pos = 0;
     memcpy(out + pos, DISCO_MAGIC, 6); pos += 6;
-    memcpy(out + pos, ml->disco_public_key, 32); pos += 32;
+    memcpy(out + pos, own_disco_public(ml, p), 32); pos += 32;
     memcpy(out + pos, nonce, DISCO_NONCE_LEN); pos += DISCO_NONCE_LEN;
     memcpy(out + pos, ciphertext, sizeof(ciphertext)); pos += sizeof(ciphertext);
     *out_len = pos;
@@ -1944,8 +2100,17 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
      * otherwise random sender keys force a full scalar multiplication per
      * packet (unauthenticated CPU DoS, reachable via DERP). Tailscale's
      * magicsock likewise ignores disco messages from unknown keys. */
-    if (find_peer_by_disco_key(ml, sender_disco_key) < 0) {
+    const int sender_idx = find_peer_by_disco_key(ml, sender_disco_key);
+    if (sender_idx < 0) {
         ESP_LOGD(TAG, "DISCO from unknown disco key, ignoring");
+        return;
+    }
+    /* esphome-tailcat: a Tailcat client's DISCO is sealed to Tailcat's disco key, and comes
+     * over the Tailcat relay or direct UDP, never the tailnet's relay (and the reverse). */
+    const ml_peer_t *sender = &ml->peers[sender_idx];
+    if (pkt->via_derp &&
+        (pkt->relay == ML_RELAY_TAILCAT) != (sender->kind == ML_PEER_KIND_TAILCAT)) {
+        ESP_LOGD(TAG, "DISCO on the other network's relay, ignoring");
         return;
     }
 
@@ -1956,7 +2121,7 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     /* Cached shared key: the X25519 inside nacl_box_open() costs ~30 ms and
      * would otherwise run on every DISCO packet received. */
     uint8_t disco_shared[32];
-    nacl_box_shared_get(disco_shared, sender_disco_key, ml->disco_private_key);
+    nacl_box_shared_get(disco_shared, sender_disco_key, own_disco_private(ml, sender));
 
     if (nacl_box_open_afternm(plaintext, ciphertext, ciphertext_len, nonce,
                               disco_shared) != 0) {
@@ -2107,11 +2272,165 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
  * WireGuard Packet Processing
  * ========================================================================== */
 
+/* ============================================================================
+ * Tailcat meow (esphome-tailcat, Tailcat on)
+ *
+ * As onMeow in tailcat.go (v0.8.0): the client's node key is the DERP sender (the relay
+ * authenticates it), not the copy inside the packet. A client in the allow list is added
+ * as a peer, once, and every meow from it is answered with "meowed" after that; the client
+ * retries about once a second until it gets one. Anyone else gets no answer at all.
+ * ========================================================================== */
+
+static void tailcat_send_meowed(microlink_t *ml, const uint8_t *dest) {
+    uint8_t m[ML_TC_MEOWED_LEN];
+    ml_tc_encode_meowed(m);
+    if (!ml->tc || ml_relay_queue_send(&ml->tc->relay, dest, m, sizeof(m)) != ESP_OK) {
+        ESP_LOGW(TAG, "Tailcat: could not queue meowed");
+    }
+}
+
+/* At most one line per 30 s per kind: clients meow once a second. */
+static bool tailcat_log_ok(uint64_t *last_ms) {
+    uint64_t now = ml_get_time_ms();
+    if (*last_ms != 0 && now - *last_ms < 30000) return false;
+    *last_ms = now;
+    return true;
+}
+
+/* A free ml->peers slot and a free WireGuard slot, checked before an ID is spent. */
+static bool tailcat_has_room(const microlink_t *ml) {
+    if (!ml->wg_netif) return false;
+    bool peer_free = false;
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        if (!ml->peers[i].active) { peer_free = true; break; }
+    }
+    if (!peer_free) return false;
+    const struct wireguard_device *dev =
+        (const struct wireguard_device *)((struct netif *)ml->wg_netif)->state;
+    if (!dev) return false;
+    for (int x = 0; x < WIREGUARD_MAX_PEERS; x++) {
+        if (!dev->peers[x].valid) return true;
+    }
+    return false;
+}
+
+static void tailcat_handle_meow(microlink_t *ml, const ml_rx_packet_t *pkt) {
+    static uint64_t log_unlisted_ms, log_full_ms, log_refused_ms;
+    uint8_t node_key[32], disco_key[32];
+    if (!ml_tc_parse_meow_ping(pkt->data, pkt->len, node_key, disco_key)) {
+        return;   /* meowed (a server ignores it) or malformed */
+    }
+    const uint8_t *src = pkt->src_pubkey;
+    if (!ml_tailcat_client_allowed(ml, src)) {
+        if (tailcat_log_ok(&log_unlisted_ms)) {
+            ESP_LOGW(TAG, "Tailcat: meow from a key not in the allow list (%02x%02x%02x%02x...), ignored",
+                     src[0], src[1], src[2], src[3]);
+        }
+        return;
+    }
+
+    /* One key, one network: a node key or disco key a tailnet peer already has is refused, so
+     * relay choice (ml_relay_for_key) and disco lookups by key stay unambiguous. */
+    for (int i = 0; i < ml->peer_count; i++) {
+        const ml_peer_t *q = &ml->peers[i];
+        if (!q->active) continue;
+        bool same_node = memcmp(q->public_key, src, 32) == 0;
+        bool same_disco = memcmp(q->disco_key, disco_key, 32) == 0;
+        if ((q->kind != ML_PEER_KIND_TAILCAT && (same_node || same_disco)) ||
+            (q->kind == ML_PEER_KIND_TAILCAT && !same_node && same_disco)) {
+            if (tailcat_log_ok(&log_refused_ms)) {
+                ESP_LOGW(TAG, "Tailcat: meow reuses another peer's key (%02x%02x%02x%02x...), ignored",
+                         src[0], src[1], src[2], src[3]);
+            }
+            return;
+        }
+    }
+
+    int idx = find_peer_by_key_kind(ml, src, ML_PEER_KIND_TAILCAT);
+    if (idx >= 0 && ml->peers[idx].wg_peer_index >= 0) {
+        ml_peer_t *p = &ml->peers[idx];
+        if (memcmp(p->disco_key, disco_key, 32) != 0) {
+            /* A restarted client may bring a new disco key: path discovery needs it. */
+            memcpy(p->disco_key, disco_key, 32);
+            p->has_direct_path = false;
+            p->trust_until_ms = 0;
+        }
+        tailcat_send_meowed(ml, src);
+        /* A meow means a client process has (re)started, and it knows none of our UDP
+         * endpoints (they are not in the address). Tell it after meowed, so it already has us
+         * as a peer; it then probes them and can move off the relay. Clients stop meowing
+         * once answered, so this is a few packets per client start. */
+        if (!ml_at_socket_is_ready()) disco_send_call_me_maybe(ml, idx);
+        return;
+    }
+    /* A half-added entry (WireGuard refused it) is left inactive, so find_peer_by_key_kind
+     * cannot see it: look through every slot, and start again with the same ID. */
+    uint32_t vpn_ip = 0;
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        if (!ml->peers[i].active && ml->peers[i].kind == ML_PEER_KIND_TAILCAT &&
+            ml_tailcat_is_id(ml->peers[i].vpn_ip) &&
+            memcmp(ml->peers[i].public_key, src, 32) == 0) {
+            vpn_ip = ml->peers[i].vpn_ip;
+            break;
+        }
+    }
+    if (idx < 0 && !tailcat_has_room(ml)) {
+        if (tailcat_log_ok(&log_full_ms)) {
+            ESP_LOGW(TAG, "Tailcat: no free peer slot for an allowed client");
+        }
+        return;
+    }
+
+    /* Only this task touches it, and ml_peer_update_t is too big for the stack comfortably. */
+    static ml_peer_update_t u;
+    memset(&u, 0, sizeof(u));
+    u.action = ML_PEER_ADD;
+    u.kind = ML_PEER_KIND_TAILCAT;
+    u.vpn_ip = idx >= 0 ? ml->peers[idx].vpn_ip : (vpn_ip ? vpn_ip : ml_tailcat_alloc_id(ml));
+    if (u.vpn_ip == 0) {
+        if (tailcat_log_ok(&log_full_ms)) ESP_LOGW(TAG, "Tailcat: out of client IDs until restart");
+        return;
+    }
+    u.key_valid = true;
+    memcpy(u.public_key, src, 32);
+    u.disco_valid = true;
+    memcpy(u.disco_key, disco_key, 32);
+    snprintf(u.hostname, sizeof(u.hostname), "tailcat-%02x%02x%02x%02x", src[0], src[1], src[2], src[3]);
+    u.derp_region = 0;   /* not on the tailnet's DERP map: its relay is ml->tc->relay */
+    u.online_valid = true;
+    u.online = true;
+
+    idx = add_peer(ml, &u);
+    if (idx < 0) {
+        if (tailcat_log_ok(&log_full_ms)) ESP_LOGW(TAG, "Tailcat: no room for client %s", u.hostname);
+        return;
+    }
+    if (ml->peers[idx].wg_peer_index < 0) {
+        /* Left inactive with its ID: the next meow retries with the same one. */
+        ml_tailcat_keys_lock(ml);
+        ml->peers[idx].active = false;
+        ml_tailcat_keys_unlock(ml);
+        if (tailcat_log_ok(&log_refused_ms)) ESP_LOGW(TAG, "Tailcat: WireGuard refused client %s", u.hostname);
+        return;
+    }
+    ESP_LOGI(TAG, "Tailcat: client %s added", u.hostname);
+    tailcat_send_meowed(ml, src);
+    if (!ml_at_socket_is_ready()) disco_send_call_me_maybe(ml, idx);
+}
+
 static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     ESP_LOGD(TAG, "WG RX: %d bytes, via_derp=%d, type=%d, from=%02x%02x%02x%02x",
              (int)pkt->len, pkt->via_derp,
              pkt->len >= 4 ? pkt->data[0] : -1,
              pkt->src_pubkey[0], pkt->src_pubkey[1], pkt->src_pubkey[2], pkt->src_pubkey[3]);
+    /* esphome-tailcat: a meow is a control packet on the Tailcat relay, never WireGuard. Only
+     * that relay's are read: on the tailnet's relay the sender is a tailnet node. */
+    if (ml->tc && pkt->via_derp && pkt->relay == ML_RELAY_TAILCAT &&
+        ml_tc_is_meow(pkt->data, pkt->len)) {
+        tailcat_handle_meow(ml, pkt);
+        free(pkt->data);
+        return;
+    }
     if (!ml->wg_netif) {
         free(pkt->data);
         return;
@@ -2233,14 +2552,14 @@ static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
 
     uint8_t ciphertext[sizeof(plaintext) + NACL_BOX_MACBYTES];
     uint8_t disco_shared[32];
-    nacl_box_shared_get(disco_shared, p->disco_key, ml->disco_private_key);
+    nacl_box_shared_get(disco_shared, p->disco_key, own_disco_private(ml, p));
     nacl_box_afternm(ciphertext, plaintext, pt_len, nonce, disco_shared);
 
     /* Build packet: magic(6) + disco_pubkey(32) + nonce(24) + ciphertext */
     uint8_t pkt[256];
     size_t pos = 0;
     memcpy(pkt + pos, DISCO_MAGIC, 6); pos += 6;
-    memcpy(pkt + pos, ml->disco_public_key, 32); pos += 32;
+    memcpy(pkt + pos, own_disco_public(ml, p), 32); pos += 32;
     memcpy(pkt + pos, nonce, DISCO_NONCE_LEN); pos += DISCO_NONCE_LEN;
     size_t ct_len = pt_len + NACL_BOX_MACBYTES;
     memcpy(pkt + pos, ciphertext, ct_len); pos += ct_len;
@@ -2483,7 +2802,12 @@ void ml_wg_mgr_task(void *arg) {
     disco_probe_start_idx = 0;
 
     /* Load cached peers from NVS for fast boot */
-    int cached = ml_peer_nvs_load_all(ml->peers, ML_MAX_PEERS);
+    /* esphome-tailcat: cached tailnet peers fill at most the slots add_peer would give them,
+     * leaving ml_tailcat_reserved_slots() free for Tailcat clients (0 without Tailcat), and
+     * none at all without a tailnet. */
+    int cached = ml_tailnet_enabled(ml)
+                     ? ml_peer_nvs_load_all(ml->peers, ML_MAX_PEERS - ml_tailcat_reserved_slots(ml))
+                     : 0;
     if (cached > 0) {
         ml->peer_count = cached;
         ESP_LOGI(TAG, "Pre-loaded %d cached peers from NVS", cached);

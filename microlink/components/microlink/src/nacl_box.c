@@ -461,12 +461,36 @@ int nacl_box_beforenm(uint8_t *shared_key,
 static struct {
     uint8_t peer_pk[32];
     uint8_t shared_key[32];
+    uint8_t owner;      /* esphome-tailcat: index into s_shared_cache_owner_sk */
     bool    valid;
 } s_shared_cache[NACL_SHARED_CACHE_SLOTS];
 
 static int s_shared_cache_next;
 
-static uint8_t s_shared_cache_owner_sk[32];
+/* esphome-tailcat: two owning disco keys at once (the tailnet's and Tailcat's), so switching
+ * between them does not flush the cache every time. A third key replaces the older owner and
+ * drops its entries. */
+#define NACL_SHARED_CACHE_OWNERS 2
+static uint8_t s_shared_cache_owner_sk[NACL_SHARED_CACHE_OWNERS][32];
+static uint8_t s_shared_cache_owner_next;
+
+/* Index of our_sk's owner, claiming one (and dropping its entries) when it has none.
+ * Caller holds s_shared_cache_lock. */
+static int shared_cache_owner(const uint8_t *our_sk, bool claim) {
+    for (int o = 0; o < NACL_SHARED_CACHE_OWNERS; o++) {
+        if (memcmp(s_shared_cache_owner_sk[o], our_sk, 32) == 0) return o;
+    }
+    if (!claim) return -1;
+    int o = s_shared_cache_owner_next;
+    s_shared_cache_owner_next = (uint8_t)((o + 1) % NACL_SHARED_CACHE_OWNERS);
+    for (int i = 0; i < NACL_SHARED_CACHE_SLOTS; i++) {
+        if (s_shared_cache[i].valid && s_shared_cache[i].owner == o) {
+            memset(&s_shared_cache[i], 0, sizeof(s_shared_cache[i]));
+        }
+    }
+    memcpy(s_shared_cache_owner_sk[o], our_sk, 32);
+    return o;
+}
 /* Every DISCO caller now runs on the wg_mgr task (ml_tcp.c and ml_udp.c post
  * requests to it instead of calling in), but the lock is kept: it is cheap,
  * and the cache must not depend on that invariant. The X25519 itself runs
@@ -483,13 +507,9 @@ int nacl_box_shared_get(uint8_t *shared_key,
      * working. Flush when the owning secret key changes. */
     bool hit = false;
     taskENTER_CRITICAL(&s_shared_cache_lock);
-    if (memcmp(s_shared_cache_owner_sk, our_sk, 32) != 0) {
-        memset(s_shared_cache, 0, sizeof(s_shared_cache));
-        s_shared_cache_next = 0;
-        memcpy(s_shared_cache_owner_sk, our_sk, 32);
-    }
+    const int owner = shared_cache_owner(our_sk, true);
     for (int i = 0; i < NACL_SHARED_CACHE_SLOTS; i++) {
-        if (s_shared_cache[i].valid &&
+        if (s_shared_cache[i].valid && s_shared_cache[i].owner == owner &&
             memcmp(s_shared_cache[i].peer_pk, peer_pk, 32) == 0) {
             memcpy(shared_key, s_shared_cache[i].shared_key, 32);
             hit = true;
@@ -503,11 +523,13 @@ int nacl_box_shared_get(uint8_t *shared_key,
     if (ret != 0) return ret;
 
     taskENTER_CRITICAL(&s_shared_cache_lock);
-    if (memcmp(s_shared_cache_owner_sk, our_sk, 32) == 0) {
+    const int owner_now = shared_cache_owner(our_sk, false);
+    if (owner_now >= 0) {
         int slot = s_shared_cache_next;
         s_shared_cache_next = (s_shared_cache_next + 1) % NACL_SHARED_CACHE_SLOTS;
         memcpy(s_shared_cache[slot].peer_pk, peer_pk, 32);
         memcpy(s_shared_cache[slot].shared_key, shared_key, 32);
+        s_shared_cache[slot].owner = (uint8_t)owner_now;
         s_shared_cache[slot].valid = true;
     }
     taskEXIT_CRITICAL(&s_shared_cache_lock);
@@ -518,6 +540,7 @@ void nacl_box_shared_cache_wipe(void) {
     taskENTER_CRITICAL(&s_shared_cache_lock);
     memset(s_shared_cache, 0, sizeof(s_shared_cache));
     memset(s_shared_cache_owner_sk, 0, sizeof(s_shared_cache_owner_sk));
+    s_shared_cache_owner_next = 0;
     s_shared_cache_next = 0;
     taskEXIT_CRITICAL(&s_shared_cache_lock);
 }

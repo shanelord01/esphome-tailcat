@@ -41,6 +41,7 @@ static const char *TAG = "microlink";
 
 /* X25519 from x25519.h */
 #include "x25519.h"
+#include "ml_tailcat.h"   /* esphome-tailcat: its relay, in start, stop and release */
 
 /* ============================================================================
  * Key Management (loaded once at init, read-only after)
@@ -217,6 +218,7 @@ void ml_task_exit(microlink_t *ml, uint32_t task_bit) {
         if (task_bit & ML_TASK_BIT_DERP_TX) ml->derp_tx_task = NULL;
         if (task_bit & ML_TASK_BIT_COORD)   ml->coord_task = NULL;
         if (task_bit & ML_TASK_BIT_WG_MGR)  ml->wg_mgr_task = NULL;
+        /* esphome-tailcat: the Tailcat tasks keep no handle in ml. */
         /* From here on ml may be freed by another task at any moment. */
         __atomic_fetch_and(&ml->tasks_alive, ~task_bit, __ATOMIC_RELEASE);
     }
@@ -225,11 +227,13 @@ void ml_task_exit(microlink_t *ml, uint32_t task_bit) {
 }
 
 static void ml_describe_tasks(uint32_t mask, char *out, size_t out_len) {
-    snprintf(out, out_len, "%s%s%s%s",
+    snprintf(out, out_len, "%s%s%s%s%s%s",
              (mask & ML_TASK_BIT_NET_IO)  ? " net_io"  : "",
              (mask & ML_TASK_BIT_DERP_TX) ? " derp_tx" : "",
              (mask & ML_TASK_BIT_COORD)   ? " coord"   : "",
-             (mask & ML_TASK_BIT_WG_MGR)  ? " wg_mgr"  : "");
+             (mask & ML_TASK_BIT_WG_MGR)  ? " wg_mgr"  : "",
+             (mask & ML_TASK_BIT_TC_RELAY) ? " tc_relay" : "",   /* esphome-tailcat */
+             (mask & ML_TASK_BIT_TC_MAP)  ? " tc_map"  : "");
 }
 
 /* Wait until every task has exited or timeout_ms passes. Returns the mask of
@@ -290,6 +294,7 @@ static void ml_release_run_resources(microlink_t *ml) {
      * ml_derp_disconnect); these only catch a task that never ran. */
     if (ml->coord_sock >= 0)  { ml_close_sock(ml->coord_sock);  ml->coord_sock = -1; }
     if (ml->derp.sockfd >= 0) { ml_derp_disconnect(ml); }
+    if (ml->tc && ml->tc->conn.sockfd >= 0) ml_relay_disconnect(&ml->tc->relay);   /* esphome-tailcat */
 
     if (ml->wg_netif) {
         /* wg_mgr removes and frees the netif on exit; if it is still here
@@ -337,6 +342,7 @@ static void ml_release(microlink_t *ml) {
     if (ml->coord_cmd_queue)   { vQueueDelete(ml->coord_cmd_queue);   ml->coord_cmd_queue = NULL; }
     if (ml->peer_update_queue) { vQueueDelete(ml->peer_update_queue); ml->peer_update_queue = NULL; }
     if (ml->wg_wake)           { vSemaphoreDelete(ml->wg_wake);       ml->wg_wake = NULL; }
+    ml_tailcat_deinit(ml);   /* esphome-tailcat: frees the Tailcat state, wipes its keys */
     if (ml->derp_wake_fd >= 0) { close(ml->derp_wake_fd);             ml->derp_wake_fd = -1; }
     if (ml->events)            { vEventGroupDelete(ml->events);       ml->events = NULL; }
 
@@ -439,6 +445,9 @@ microlink_t *microlink_init(const microlink_config_t *config) {
 
     /* Copy config */
     ml->config = *config;
+    if (ml->config.netcheck_override_enabled) {   /* esphome-tailcat */
+        ESP_LOGW(TAG, "netcheck_override is not supported in this build yet: the home DERP region is fixed");
+    }
     if (ml->config.max_peers == 0) ml->config.max_peers = ML_MAX_PEERS;
     if (ml->config.max_peers > ML_MAX_PEERS) ml->config.max_peers = ML_MAX_PEERS;
     ml->config.enable_derp = true;  /* Always need DERP for relay */
@@ -633,6 +642,20 @@ microlink_t *microlink_init(const microlink_config_t *config) {
         return NULL;
     }
 
+    /* esphome-tailcat: the tailnet relay (see ml_relay_t), then Tailcat's own keys, relay and
+     * address. A Tailcat failure leaves the tailnet running (ml->tc stays NULL); without a
+     * tailnet there is nothing left to run. */
+    ml_relay_init(&ml->derp_relay, ml, ML_RELAY_TAILNET, &ml->derp, ml->derp_tx_queue,
+                  ml->events, &ml->derp_wake_fd, ML_TASK_BIT_DERP_TX,
+                  ml->wg_public_key, ml->wg_private_key);
+    if (ml->config.tailcat && ml_tailcat_init(ml) != ESP_OK) {
+        ESP_LOGE(TAG, "Tailcat setup failed");
+        if (!ml_tailnet_enabled(ml)) {
+            ml_release(ml);
+            return NULL;
+        }
+    }
+
     ESP_LOGI(TAG, "MicroLink v2 initialized (max_peers=%d)", ml->config.max_peers);
     return ml;
 }
@@ -760,6 +783,14 @@ skip_bsd_socket:
         }
     }
 
+    /* esphome-tailcat: Tailcat's relay task (nothing with Tailcat off). If it cannot be made
+     * the whole start fails, as for any other task here, and the caller retries. */
+    if (ml_tailcat_start(ml) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start Tailcat");
+        microlink_stop(ml);
+        return ESP_FAIL;
+    }
+
     /* WiFi is expected to be connected before microlink_start() is called.
      * Signal the event so coord/wg_mgr tasks proceed immediately. */
     xEventGroupSetBits(ml->events, ML_EVT_WIFI_CONNECTED);
@@ -818,6 +849,7 @@ esp_err_t microlink_rebind(microlink_t *ml) {
      * Pending TX packets are drained but WG state is preserved. */
     xEventGroupClearBits(ml->events, ML_EVT_DERP_CONNECTED);
     xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
+    ml_tailcat_rebind(ml);   /* esphome-tailcat: its own relay (no-op if off) */
     ESP_LOGI(TAG, "Rebind: signaled coord + DERP to reconnect");
 
     /* Step 4: Brief delay for coord/DERP to process reconnect signals */
@@ -899,7 +931,7 @@ esp_err_t microlink_stop(microlink_t *ml) {
      * (coord's MapResponse read waits up to 60 s, DERP TLS reads up to 10 s). */
     uint32_t alive = ml_join_tasks(ml, ML_STOP_GRACE_MS);
     uint32_t waited = ML_STOP_GRACE_MS;
-    int coord_fd_done = -1, derp_fd_done = -1;
+    int coord_fd_done = -1, derp_fd_done = -1, tc_fd_done = -1;
     while (alive && waited < CONFIG_ML_STOP_TIMEOUT_MS) {
         /* A task that was between connections (DNS, TCP connect) may open a
          * new socket after the first pass; shut that one down too. Each
@@ -913,6 +945,11 @@ esp_err_t microlink_stop(microlink_t *ml) {
         if ((alive & ML_TASK_BIT_DERP_TX) && fd >= 0 && fd != derp_fd_done) {
             ml_unblock_socket(fd);
             derp_fd_done = fd;
+        }
+        fd = ml->tc ? ml->tc->conn.sockfd : -1;   /* esphome-tailcat: its relay */
+        if ((alive & ML_TASK_BIT_TC_RELAY) && fd >= 0 && fd != tc_fd_done) {
+            ml_unblock_socket(fd);
+            tc_fd_done = fd;
         }
         uint32_t slice = CONFIG_ML_STOP_TIMEOUT_MS - waited;
         if (slice > 2000) slice = 2000;
@@ -998,6 +1035,25 @@ bool ml_lan_ipv4(uint32_t *ip_out) {
     if (!netif || esp_netif_get_ip_info(netif, &info) != ESP_OK || info.ip.addr == 0) return false;
     *ip_out = ntohl(info.ip.addr);
     return true;
+}
+
+int64_t microlink_get_key_expiry(const microlink_t *ml) {   /* esphome-tailcat */
+    return ml ? ml->key_expiry_epoch : 0;
+}
+
+bool microlink_restart_requested(const microlink_t *ml) {   /* esphome-tailcat */
+    (void)ml;
+    return false;
+}
+
+uint8_t microlink_get_ctrl_nomem_streak(const microlink_t *ml) {   /* esphome-tailcat */
+    (void)ml;
+    return 0;
+}
+
+bool microlink_map_stale(const microlink_t *ml) {   /* esphome-tailcat */
+    (void)ml;
+    return false;
 }
 
 uint32_t microlink_get_vpn_ip(const microlink_t *ml) {
