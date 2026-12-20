@@ -29,14 +29,14 @@ is this base (ESPHome 2026.12.1, ESP-IDF 6.1.1), tested without a Tailcat client
 | --- | --- | --- |
 | Keys and pre-shared key kept in NVS, same address after a reflash | Works | Works |
 | Relay region picked from the Tailcat map, kept across restarts | Works | Works |
-| `tailcat <address> 80`, HTTP `GET /` | Works | Not tested yet |
-| Direct path (`tailcat ping --until-direct`) between two networks on one site | Works, 50 to 110 ms against 150 to 350 ms through the relay | Not tested yet |
-| A client key that is not on the allow list | Gets no answer | Not tested yet |
+| `tailcat <address> 80`, HTTP `GET /` | Works | Works, Tailcat alone and side by side with the tailnet |
+| Direct path (`tailcat ping --until-direct`) between two networks on one site | Works, 50 to 110 ms against 150 to 350 ms through the relay | Works, 51 to 196 ms |
+| A client key that is not on the allow list | Gets no answer | Gets no answer |
 | Tailscale and Tailcat side by side: HTTP over the tailnet, `tailscale ping` direct | Works | Works |
 | Tailnet ACL allowing only tcp 80: HTTP answers and ping gets no reply, also after the VPN switch is turned off and on | Not tested | Works |
 | 35 minutes side by side: free memory steady, no restarts | Not tested | Works |
-| Tailnet peers fill the peer table: a Tailcat client still gets a slot | Works | Not tested yet |
-| Re-pair button: new region, new address, old address stops answering | Works | New region; new address and old address not tested yet |
+| Tailnet peers fill the peer table: a Tailcat client still gets a slot | Works | Works |
+| Re-pair button: new region, new address, old address stops answering | Works | Works |
 | Reset identity button: new keys, new address, tailnet unaffected | Works | Works |
 | A saved auth key is ignored by a build without the `auth_key` text entity | Not tested | Works |
 | Direct path from a phone on mobile data (carrier-grade NAT) | Not tested yet | Not tested yet |
