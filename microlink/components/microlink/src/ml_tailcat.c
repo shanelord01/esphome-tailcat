@@ -27,6 +27,7 @@
  */
 #include "ml_tailcat.h"
 #include "ml_tailcat_wire.h"
+#include "ml_diag.h"
 #include "x25519.h"   /* WireGuard's, as microlink.c */
 #include "wireguard.h"
 
@@ -48,6 +49,10 @@ static const char *TAG = "ml_tailcat";
 #define TC_NVS_KEY_DISCO   "tc_disco_pri"
 #define TC_NVS_KEY_PSK     "tc_psk"
 #define TC_NOTE_PREFERRED_MS 60000
+/* The relay's task tries a lost connection three times and then waits to be asked again.
+ * While the relay is down it is asked again after 5 s, the wait doubling to 60 s. */
+#define TC_REDIAL_FIRST_MS   5000
+#define TC_REDIAL_MAX_MS     60000
 
 /* ---------------------------------------------------------------------------
  * Identity
@@ -167,6 +172,8 @@ esp_err_t ml_tailcat_start(microlink_t *ml) {
     /* microlink_start refuses while any task of the last run is alive, so no relay task
      * runs here. Stale connect/reconnect requests from that run go. */
     xEventGroupClearBits(tc->events, 0x00FFFFFFu);
+    tc->next_redial_ms = 0;   /* redial state from the last run goes too */
+    tc->redial_wait_ms = 0;
     /* Same stack, priority and core as the tailnet relay's task. The bit goes up before
      * the create, as in microlink_start. */
     __atomic_fetch_or(&ml->tasks_alive, ML_TASK_BIT_TC_RELAY, __ATOMIC_RELEASE);
@@ -380,6 +387,45 @@ static void tc_note_preferred(struct ml_tailcat *tc) {
     if (xQueueSend(tc->tx_queue, &item, 0) != pdTRUE) free(ka);
 }
 
+/* Keeps asking a lost relay connection to come back. Without this a connection lost during a
+ * network outage longer than the relay task's three tries stays down until a restart, a
+ * region move or a VPN reconnect. Runs on the relay's own task, between its connect tries. */
+static void tc_redial_tick(struct ml_tailcat *tc, uint64_t now, bool up) {
+    if (up) {
+        tc->next_redial_ms = 0;
+        tc->redial_wait_ms = 0;
+        return;
+    }
+    if (ml_shutdown_requested(tc->relay.ml)) return;
+    /* A request still waiting for the task, or a region not known yet (the map task asks once it
+     * has one): nothing to do, and the wait is timed from when the task is free again. */
+    xSemaphoreTake(tc->lock, portMAX_DELAY);
+    bool have_host = tc->host[0] != '\0';
+    xSemaphoreGive(tc->lock);
+    if (!have_host ||
+        (xEventGroupGetBits(tc->events) & (ML_EVT_DERP_CONNECT_REQ | ML_EVT_DERP_RECONNECT))) {
+        tc->next_redial_ms = 0;
+        return;
+    }
+    if (tc->next_redial_ms == 0) {
+        /* The task has just given up (or finished the last try): wait, longer each time. */
+        if (tc->redial_wait_ms == 0) {
+            tc->redial_wait_ms = TC_REDIAL_FIRST_MS;
+        } else if (tc->redial_wait_ms < TC_REDIAL_MAX_MS) {
+            tc->redial_wait_ms *= 2;
+            if (tc->redial_wait_ms > TC_REDIAL_MAX_MS) tc->redial_wait_ms = TC_REDIAL_MAX_MS;
+        }
+        tc->next_redial_ms = now + tc->redial_wait_ms;
+        return;
+    }
+    if (now < tc->next_redial_ms) return;
+    tc->next_redial_ms = 0;
+    ESP_LOGW(TAG, "Tailcat relay still down, connecting again after %lus",
+             (unsigned long)(tc->redial_wait_ms / 1000));
+    ML_DIAG("Tailcat relay: still down, connecting again");
+    xEventGroupSetBits(tc->events, ML_EVT_DERP_CONNECT_REQ);
+}
+
 void ml_tailcat_relay_tick(ml_relay_t *r) {
     microlink_t *ml = r->ml;
     struct ml_tailcat *tc = ml->tc;
@@ -404,6 +450,7 @@ void ml_tailcat_relay_tick(ml_relay_t *r) {
         tc->printed_gen = gen;
         tc_print_address(tc);
     }
+    tc_redial_tick(tc, now, up);
     ml_tc_region_tick(ml, now, up);
     /* NotePreferred every 60 s, as the tailnet coord path does for its relay. */
     if (up && now - tc->last_note_preferred_ms > TC_NOTE_PREFERRED_MS) {

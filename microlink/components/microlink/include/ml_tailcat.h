@@ -73,6 +73,8 @@ struct ml_tailcat {
     uint64_t next_repair_try_ms;        /* a re-pair waiting on a running or failed map check */
     uint32_t region_gen;                /* address_gen the unreachable clock last restarted at */
     uint64_t last_note_preferred_ms;
+    uint64_t next_redial_ms;            /* relay down: when to ask it to connect again (0 = not due) */
+    uint32_t redial_wait_ms;            /* current wait between those asks */
 
 };
 

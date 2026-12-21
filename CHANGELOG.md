@@ -26,6 +26,7 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 - A relay connection on a lossy mobile link is no longer dropped when a write stalls for half a second. A write may now make no progress for 5 s before the connection is given up.
 - A relay connection the network has silently dropped is found and replaced: after 75 s with nothing received the device pings the relay, and reconnects if no answer comes within 20 s.
+- The Tailcat relay no longer stays down after an outage longer than its three reconnect tries. The device keeps asking it to connect again, 5 s after the last try and then backing off to every 60 s.
 
 ### Changed
 
