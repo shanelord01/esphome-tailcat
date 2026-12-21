@@ -20,6 +20,8 @@
  */
 
 #include "microlink_internal.h"
+#include "ml_diag.h"        /* esphome-tailcat */
+#include "ml_tailcat_wire.h" /* esphome-tailcat: ml_tc_is_meow for the diagnostics log */
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_random.h"
@@ -143,6 +145,11 @@ static void derp_tls_abort(ml_relay_t *r, int sock) {
     r->conn->sockfd = -1;
 }
 
+/* esphome-tailcat: quiet-link check (ml_relay_io_task). Relays send a keepalive every 60 s. */
+#define ML_RELAY_WRITE_WAIT_MS 5000
+#define ML_RELAY_QUIET_MS       75000
+#define ML_RELAY_PROBE_WAIT_MS  20000
+
 /* DERP frame types */
 #define DERP_FRAME_SERVER_KEY   0x01
 #define DERP_FRAME_CLIENT_INFO  0x02
@@ -229,7 +236,10 @@ static esp_err_t derp_recv_frame_header(ml_relay_t *r, uint8_t *type,
 static int derp_tls_write_all(ml_relay_t *r, const uint8_t *data, size_t len) {
     size_t written = 0;
     int retries = 0;
-    const int max_retries = 50;  /* 50 * 10ms = 500ms max */
+    /* How long a write may make no progress before the link is given up. On a lossy mobile link a
+     * lost TCP segment holds the send buffer full while it is resent, often for well over a second,
+     * and 500 ms dropped healthy links there. Any progress resets the count. */
+    const int max_retries = ML_RELAY_WRITE_WAIT_MS / 10;
 
     while (written < len) {
         int ret = mbedtls_ssl_write(&r->conn->ssl, data + written, len - written);
@@ -316,6 +326,28 @@ static pkt_type_t classify_packet(const uint8_t *data, size_t len) {
     return PKT_UNKNOWN;
 }
 
+/* esphome-tailcat: names for the diagnostics log. */
+static const char *diag_relay_name(const ml_relay_t *r) {
+    return r->id == ML_RELAY_TAILCAT ? "Tailcat" : "tailnet";
+}
+
+/* What a relayed or direct packet is, for the diagnostics log. NULL for WireGuard data, which
+ * is only counted: one line per tunnelled packet would bury everything else. */
+static const char *diag_packet_kind(const uint8_t *data, size_t len, bool tailcat) {
+    if (len >= 62 && memcmp(data, DISCO_MAGIC, 6) == 0) return "disco";
+    if (tailcat && ml_tc_is_meow(data, len)) return "Tailcat join";
+    if (len >= 4) {
+        switch (data[0]) {
+        case 1: return "WireGuard handshake start";
+        case 2: return "WireGuard handshake reply";
+        case 3: return "WireGuard cookie";
+        case 4: return NULL;
+        default: break;
+        }
+    }
+    return "unknown";
+}
+
 static void route_derp_packet(ml_relay_t *r, uint8_t *data, size_t len,
                                const uint8_t *src_pubkey) {
     pkt_type_t type = classify_packet(data, len);
@@ -330,6 +362,9 @@ static void route_derp_packet(ml_relay_t *r, uint8_t *data, size_t len,
 
     QueueHandle_t target = (type == PKT_DISCO) ? r->ml->disco_rx_queue : r->ml->wg_rx_queue;
     if (xQueueSend(target, &pkt, 0) != pdTRUE) {
+        r->diag_dropped++; /* esphome-tailcat */
+        ML_DIAG("%s relay: packet from %02x%02x%02x%02x dropped, receive queue full", /* esphome-tailcat */
+                diag_relay_name(r), ML_DIAG_K4(src_pubkey));
         free(data);
     } else {
         ml_wg_mgr_wake(r->ml);
@@ -342,6 +377,12 @@ static void dispatch_derp_frame(ml_relay_t *r, uint8_t frame_type,
     switch (frame_type) {
     case DERP_FRAME_RECV_PACKET:
         if (payload) {
+            r->diag_pkts++; /* esphome-tailcat */
+            if (ml_diag_on) { /* esphome-tailcat */
+                const char *kind = diag_packet_kind(payload, payload_len, r->id == ML_RELAY_TAILCAT);
+                if (kind) ML_DIAG("%s relay: %s from %02x%02x%02x%02x (%d bytes)", /* esphome-tailcat */
+                                  diag_relay_name(r), kind, ML_DIAG_K4(src_key), (int)payload_len);
+            }
             ESP_LOGD(TAG, "DERP RecvPacket: %d bytes from %02x%02x%02x%02x, hdr=%02x",
                      (int)payload_len,
                      src_key[0], src_key[1], src_key[2], src_key[3],
@@ -352,11 +393,13 @@ static void dispatch_derp_frame(ml_relay_t *r, uint8_t frame_type,
         break;
 
     case DERP_FRAME_KEEP_ALIVE:
+        r->diag_other++; /* esphome-tailcat */
         ESP_LOGD(TAG, "DERP KeepAlive received");
         break;
 
     case DERP_FRAME_PING:
         /* Echo ping data back as PONG directly (single-threaded, safe to write) */
+        r->diag_other++; /* esphome-tailcat */
         if (payload && payload_len > 0) {
             ESP_LOGD(TAG, "DERP PING received, sending PONG");
             derp_write_frame(r, DERP_FRAME_PONG, payload, payload_len);
@@ -364,11 +407,15 @@ static void dispatch_derp_frame(ml_relay_t *r, uint8_t frame_type,
         break;
 
     case DERP_FRAME_PONG:
+        r->diag_other++; /* esphome-tailcat */
         ESP_LOGD(TAG, "DERP PONG received");
         break;
 
     case DERP_FRAME_PEER_GONE:
+        r->diag_other++; /* esphome-tailcat */
         if (payload && payload_len >= 32) {
+            ML_DIAG("%s relay: peer %02x%02x%02x%02x is not connected to the relay (reason %d)", /* esphome-tailcat */
+                    diag_relay_name(r), ML_DIAG_K4(payload), payload_len > 32 ? payload[32] : 0);
             ESP_LOGD(TAG, "DERP PeerGone: %02x%02x%02x%02x (len=%d)",
                      payload[0], payload[1], payload[2], payload[3],
                      (int)payload_len);
@@ -376,6 +423,7 @@ static void dispatch_derp_frame(ml_relay_t *r, uint8_t frame_type,
         break;
 
     default:
+        r->diag_other++; /* esphome-tailcat */
         ESP_LOGD(TAG, "DERP frame type 0x%02x ignored (%d bytes)",
                  frame_type, (int)payload_len);
         break;
@@ -454,6 +502,7 @@ static int poll_derp_read(ml_relay_t *r) {
             if (n <= 0) return -1;
             left -= (uint32_t)n;
         }
+        r->diag_dropped++; /* esphome-tailcat */
         ESP_LOGW(TAG, "Dropped a relayed packet of %lu bytes (too large)", (unsigned long)len);
         return 1;
     }
@@ -492,6 +541,7 @@ static int poll_derp_read(ml_relay_t *r) {
     if (frame_type == DERP_FRAME_RECV_PACKET && len <= 32) {
         /* Too short to carry a source key + payload: drop rather than route
          * it with an all-zero source key. */
+        r->diag_dropped++; /* esphome-tailcat */
         free(buf);
         return 1;
     }
@@ -652,6 +702,8 @@ void ml_relay_io_task(void *arg) {
     uint64_t last_heartbeat_ms = 0;
     uint64_t connected_since_ms = 0;
     bool verbose_phase = false;  /* verbose logging for first 15s after connect */
+    uint64_t diag_last_ms = 0;   /* esphome-tailcat: last diagnostics summary */
+    uint64_t probe_sent_ms = 0;  /* esphome-tailcat: quiet-link ping, 0 = none outstanding */
 
     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
         loop_count++;
@@ -676,6 +728,52 @@ void ml_relay_io_task(void *arg) {
                          (unsigned long)loop_count);
                 last_status_ms = now_ms;
             }
+        }
+
+        /* esphome-tailcat: a summary each minute while the diagnostics log is on */
+        if (ml_diag_on && loop_start - diag_last_ms >= 60000) {
+            diag_last_ms = loop_start;
+            if (r->conn->connected) {
+                ML_DIAG("%s relay: up, last frame %lus ago; since start received %lu packets, " /* esphome-tailcat */
+                        "%lu other frames, %lu dropped; sent %lu", diag_relay_name(r),
+                        (unsigned long)((loop_start - r->conn->last_recv_ms) / 1000),
+                        (unsigned long)r->diag_pkts, (unsigned long)r->diag_other,
+                        (unsigned long)r->diag_dropped, (unsigned long)frames_tx);
+            } else {
+                ML_DIAG("%s relay: not connected", diag_relay_name(r)); /* esphome-tailcat */
+            }
+        }
+
+        /* esphome-tailcat: a relay sends a keepalive at least once a minute, so a link with
+         * nothing received for longer is pinged, and replaced if the ping gets no answer. Without
+         * this a connection the network has dropped (a NAT entry timed out, a mobile link moved)
+         * stays "connected" here and every relayed packet is lost until a send happens to fail. */
+        if (r->conn->connected) {
+            if (probe_sent_ms != 0 && r->conn->last_recv_ms >= probe_sent_ms) {
+                probe_sent_ms = 0;   /* something arrived: the link is alive */
+            }
+            if (probe_sent_ms == 0 && loop_start - r->conn->last_recv_ms >= ML_RELAY_QUIET_MS) {
+                uint8_t ping[8];
+                esp_fill_random(ping, sizeof(ping));
+                probe_sent_ms = loop_start;
+                ML_DIAG("%s relay: nothing received for %lus, checking the link", diag_relay_name(r), /* esphome-tailcat */
+                        (unsigned long)((loop_start - r->conn->last_recv_ms) / 1000));
+                if (derp_write_frame(r, DERP_FRAME_PING, ping, sizeof(ping)) < 0) {
+                    ESP_LOGW(TAG, "DERP write failed");
+                    ML_DIAG("%s relay: send failed, reconnecting", diag_relay_name(r)); /* esphome-tailcat */
+                    r->conn->connected = false;
+                    xEventGroupSetBits(r->events, ML_EVT_DERP_RECONNECT);
+                }
+            } else if (probe_sent_ms != 0 && loop_start - probe_sent_ms >= ML_RELAY_PROBE_WAIT_MS) {
+                ESP_LOGW(TAG, "%s relay: no answer for %lus, reconnecting", diag_relay_name(r),
+                         (unsigned long)((loop_start - r->conn->last_recv_ms) / 1000));
+                ML_DIAG("%s relay: link is dead (no answer to a ping), reconnecting", diag_relay_name(r)); /* esphome-tailcat */
+                probe_sent_ms = 0;
+                r->conn->connected = false;
+                xEventGroupSetBits(r->events, ML_EVT_DERP_RECONNECT);
+            }
+        } else {
+            probe_sent_ms = 0;
         }
 
         /* ---- Handle DERP connect request from coord task ---- */
@@ -771,6 +869,7 @@ void ml_relay_io_task(void *arg) {
                 }
                 if (ret < 0) {
                     ESP_LOGW(TAG, "DERP write failed");
+                    ML_DIAG("%s relay: send failed, reconnecting", diag_relay_name(r)); /* esphome-tailcat */
                     r->conn->connected = false;
                     xEventGroupSetBits(r->events, ML_EVT_DERP_RECONNECT);
                 } else {
@@ -794,6 +893,7 @@ void ml_relay_io_task(void *arg) {
                     break;  /* No more data / timeout */
                 } else {
                     ESP_LOGW(TAG, "DERP read error: %d", ret);
+                    ML_DIAG("%s relay: read failed (%d), reconnecting", diag_relay_name(r), ret); /* esphome-tailcat */
                     r->conn->connected = false;
                     xEventGroupSetBits(r->events, ML_EVT_DERP_RECONNECT);
                     break;
@@ -932,6 +1032,16 @@ static esp_err_t relay_connect(ml_relay_t *r) {
     if (ml_getaddrinfo(derp_host, port_str, &hints, &res) != 0 || !res) {
         ESP_LOGE(TAG, "DNS resolve failed for %s", derp_host);
         return ESP_FAIL;
+    }
+
+    if (ml_diag_on) { /* esphome-tailcat */
+        if (res->ai_family == AF_INET) {
+            const uint8_t *a = (const uint8_t *)&((const struct sockaddr_in *)res->ai_addr)->sin_addr;
+            ML_DIAG("%s relay: connecting to %s (%d.%d.%d.%d) port %d", diag_relay_name(r), /* esphome-tailcat */
+                    derp_host, a[0], a[1], a[2], a[3], derp_port);
+        } else {
+            ML_DIAG("%s relay: connecting to %s (IPv6) port %d", diag_relay_name(r), derp_host, derp_port); /* esphome-tailcat */
+        }
     }
 
     int64_t t_derp_dns = esp_timer_get_time();
@@ -1351,6 +1461,8 @@ static esp_err_t relay_connect(ml_relay_t *r) {
     r->conn->connected = true;
     r->conn->last_recv_ms = ml_get_time_ms();
     xEventGroupSetBits(r->events, ML_EVT_DERP_CONNECTED);
+    ML_DIAG("%s relay: connected to %s (region %d), this unit's key %02x%02x%02x%02x", /* esphome-tailcat */
+            diag_relay_name(r), derp_host, derp_region_used, ML_DIAG_K4(r->node_public));
 
     int64_t t_derp_done = esp_timer_get_time();
     ESP_LOGI(TAG, "[TIMING] DERP total: %ld ms (DNS=%ld, TCP=%ld, TLS=%ld, proto=%ld)",

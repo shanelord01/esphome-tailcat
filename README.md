@@ -139,6 +139,30 @@ Entities for Tailcat:
 The `vpn_enabled` switch starts and stops both. Tailcat's relay always checks the relay's TLS
 certificate: `derp_tls_verify` is for the tailnet's relays only.
 
+### Remote access diagnostics
+
+The `debug_log` switch also turns on a step-by-step log of remote access, under the tag
+`vpn_diag` at INFO, so it reaches the web page's log and Home Assistant with the logger at INFO or
+DEBUG:
+
+```yaml
+switch:
+  - platform: tailscale
+    debug_log:
+      name: "VPN Detailed Log"
+
+logger:
+  task_log_buffer_size: 2048   # the default (768) holds about 6 lines and drops bursts
+```
+
+It logs each relay connect and reconnect, each disco, Tailcat join and WireGuard handshake packet
+with the sender's key prefix and the path it came by (which relay, or the address and port of a
+direct path), why a packet is ignored (unknown key, not on the allow list, a failed check), each
+handshake result, and a summary of each relay connection every minute. At most 20 lines a second
+are written, and a note says how many were left out. Lines carry IP addresses and ports, peer and
+relay host names, and the first 4 bytes of public keys. Private keys, pre-shared keys, the auth key and the `tc...` address
+are never logged. With the switch off nothing is formatted and nothing is written.
+
 ## How it works
 
 The device is the Tailcat server. It generates a WireGuard node key, a disco key and a 32-byte
@@ -156,6 +180,13 @@ The relay region comes from `https://tailcat.dev/derpmap.json`. The device check
 start and every 6 hours. If its region leaves the map it moves to the nearest other one, and the
 address changes. If the region stays listed but cannot be reached for an hour, `tailcat_relay`
 says `unreachable` and the re-pair button moves it.
+
+Each relay connection is checked for silence. A relay sends a keepalive at least once a minute, so
+when nothing has arrived for 75 s the device pings the relay, and reconnects if no answer comes
+within 20 s. A connection the network dropped (a NAT entry that timed out, a mobile link that
+moved) is replaced instead of losing every relayed packet until a send happens to fail. A write to
+a relay may make no progress for up to 5 s before the connection is given up: on a lossy mobile
+link a resent TCP segment often holds the send buffer full for over a second.
 
 Tailcat's tunnel is IPv6 only. The device gets `fd7a:115c:a1e0::/48` plus the first 10 bytes of
 its key as its tunnel address, and each client gets the same from its own key. Details, and the

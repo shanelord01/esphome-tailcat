@@ -13,6 +13,7 @@
  */
 
 #include "microlink_internal.h"
+#include "ml_diag.h"          /* esphome-tailcat: remote access diagnostics */
 #include "ml_filter.h"
 #include "ml_nat66.h"
 #include "ml_config_httpd.h"
@@ -1761,6 +1762,16 @@ static void disco_ping_best(microlink_t *ml, int peer_idx) {
              (int)p->best_port);
 }
 
+/* esphome-tailcat: "the Tailcat relay", "the tailnet relay" or "direct 1.2.3.4:5" for the
+ * diagnostics log. */
+static const char *diag_path(const ml_rx_packet_t *pkt, char *buf, size_t n) {
+    if (pkt->via_derp) return pkt->relay == ML_RELAY_TAILCAT ? "the Tailcat relay" : "the tailnet relay";
+    snprintf(buf, n, "direct %d.%d.%d.%d:%d", (int)((pkt->src_ip >> 24) & 0xFF),
+             (int)((pkt->src_ip >> 16) & 0xFF), (int)((pkt->src_ip >> 8) & 0xFF),
+             (int)(pkt->src_ip & 0xFF), (int)pkt->src_port);
+    return buf;
+}
+
 static void process_disco_ping(microlink_t *ml, const ml_rx_packet_t *pkt,
                                  const uint8_t *sender_disco_key,
                                  const uint8_t *decrypted, size_t decrypted_len) {
@@ -1780,6 +1791,10 @@ static void process_disco_ping(microlink_t *ml, const ml_rx_packet_t *pkt,
 
     ESP_LOGD(TAG, "DISCO PING from %s (via %s)",
              p->hostname, pkt->via_derp ? "DERP" : "direct");
+    if (ml_diag_on) { /* esphome-tailcat */
+        char b[32];
+        ML_DIAG("Disco ping from %s via %s, answering", p->hostname, diag_path(pkt, b, sizeof(b))); /* esphome-tailcat */
+    }
 
     /* Build PONG */
     uint8_t pong[256];
@@ -2050,6 +2065,11 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
         ESP_LOGD(TAG, "DISCO PONG from %s: RTT=%lu ms (via %s)",
                  p->hostname, (unsigned long)rtt_ms,
                  pkt->via_derp ? "DERP" : "direct");
+        if (ml_diag_on) { /* esphome-tailcat */
+            char b[32];
+            ML_DIAG("Disco reply from %s via %s in %lu ms", p->hostname, /* esphome-tailcat */
+                    diag_path(pkt, b, sizeof(b)), (unsigned long)rtt_ms);
+        }
 
         p->last_pong_recv_ms = now;
         uint32_t round = pending_probes[i].round;
@@ -2107,6 +2127,11 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     const int sender_idx = find_peer_by_disco_key(ml, sender_disco_key);
     if (sender_idx < 0) {
         ESP_LOGD(TAG, "DISCO from unknown disco key, ignoring");
+        if (ml_diag_on) { /* esphome-tailcat */
+            char b[32];
+            ML_DIAG("Disco from unknown disco key %02x%02x%02x%02x via %s, ignored", /* esphome-tailcat */
+                    ML_DIAG_K4(sender_disco_key), diag_path(pkt, b, sizeof(b)));
+        }
         return;
     }
     /* esphome-tailcat: a Tailcat client's DISCO is sealed to Tailcat's disco key, and comes
@@ -2115,6 +2140,7 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     if (pkt->via_derp &&
         (pkt->relay == ML_RELAY_TAILCAT) != (sender->kind == ML_PEER_KIND_TAILCAT)) {
         ESP_LOGD(TAG, "DISCO on the other network's relay, ignoring");
+        ML_DIAG("Disco from %s on the other network's relay, ignored", sender->hostname); /* esphome-tailcat */
         return;
     }
 
@@ -2130,6 +2156,7 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     if (nacl_box_open_afternm(plaintext, ciphertext, ciphertext_len, nonce,
                               disco_shared) != 0) {
         ESP_LOGW(TAG, "DISCO decrypt failed");
+        ML_DIAG("Disco from %s could not be decrypted", sender->hostname); /* esphome-tailcat */
         free(plaintext);
         return;
     }
@@ -2326,6 +2353,7 @@ static void tailcat_handle_meow(microlink_t *ml, const ml_rx_packet_t *pkt) {
     }
     const uint8_t *src = pkt->src_pubkey;
     if (!ml_tailcat_client_allowed(ml, src)) {
+        ML_DIAG("Tailcat join from %02x%02x%02x%02x ignored: not a paired phone", ML_DIAG_K4(src)); /* esphome-tailcat */
         if (tailcat_log_ok(&log_unlisted_ms)) {
             ESP_LOGW(TAG, "Tailcat: meow from a key not in the allow list (%02x%02x%02x%02x...), ignored",
                      src[0], src[1], src[2], src[3]);
@@ -2342,6 +2370,8 @@ static void tailcat_handle_meow(microlink_t *ml, const ml_rx_packet_t *pkt) {
         bool same_disco = memcmp(q->disco_key, disco_key, 32) == 0;
         if ((q->kind != ML_PEER_KIND_TAILCAT && (same_node || same_disco)) ||
             (q->kind == ML_PEER_KIND_TAILCAT && !same_node && same_disco)) {
+            ML_DIAG("Tailcat join from %02x%02x%02x%02x ignored: it reuses another peer's key", /* esphome-tailcat */
+                    ML_DIAG_K4(src));
             if (tailcat_log_ok(&log_refused_ms)) {
                 ESP_LOGW(TAG, "Tailcat: meow reuses another peer's key (%02x%02x%02x%02x...), ignored",
                          src[0], src[1], src[2], src[3]);
@@ -2359,6 +2389,8 @@ static void tailcat_handle_meow(microlink_t *ml, const ml_rx_packet_t *pkt) {
             p->has_direct_path = false;
             p->trust_until_ms = 0;
         }
+        ML_DIAG("Tailcat join from %02x%02x%02x%02x (%s): known phone, answered", ML_DIAG_K4(src), /* esphome-tailcat */
+                p->hostname);
         tailcat_send_meowed(ml, src);
         /* A meow means a client process has (re)started, and it knows none of our UDP
          * endpoints (they are not in the address). Tell it after meowed, so it already has us
@@ -2379,6 +2411,7 @@ static void tailcat_handle_meow(microlink_t *ml, const ml_rx_packet_t *pkt) {
         }
     }
     if (idx < 0 && !tailcat_has_room(ml)) {
+        ML_DIAG("Tailcat join from %02x%02x%02x%02x ignored: no free peer slot", ML_DIAG_K4(src)); /* esphome-tailcat */
         if (tailcat_log_ok(&log_full_ms)) {
             ESP_LOGW(TAG, "Tailcat: no free peer slot for an allowed client");
         }
@@ -2418,6 +2451,7 @@ static void tailcat_handle_meow(microlink_t *ml, const ml_rx_packet_t *pkt) {
         return;
     }
     ESP_LOGI(TAG, "Tailcat: client %s added", u.hostname);
+    ML_DIAG("Tailcat join from %s: phone added as a peer, answered", u.hostname); /* esphome-tailcat */
     tailcat_send_meowed(ml, src);
     if (!ml_at_socket_is_ready()) disco_send_call_me_maybe(ml, idx);
 }
