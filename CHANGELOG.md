@@ -18,6 +18,15 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 - Telemetry is removed. `disable_telemetry` is still accepted and ignored.
 - Fixes from the 20 Dec 2026 audit: forged STUN responses and replayed disco pongs can no longer move endpoints, relay pings no longer write to the TLS session from two tasks, oversized or split relay frames no longer drop the connection or fill memory, one key can no longer serve both the tailnet and Tailcat, relayed replies to Tailcat clients no longer need the tailnet relay, unchanged peers no longer rewrite flash, and malformed control messages can no longer overflow a buffer, hang the device on a date or exhaust its stack.
 
+### Added
+
+- The `debug_log` switch writes a step-by-step remote access log under the tag `vpn_diag`: relay connects, disco, Tailcat joins and WireGuard handshakes with their path, why a packet is ignored, and a summary of each relay every minute. No private keys, pre-shared keys, auth key or Tailcat address are logged. See "Remote access diagnostics" in the README.
+
+### Fixed
+
+- A relay connection on a lossy mobile link is no longer dropped when a write stalls for half a second. A write may now make no progress for 5 s before the connection is given up.
+- A relay connection the network has silently dropped is found and replaced: after 75 s with nothing received the device pings the relay, and reconnects if no answer comes within 20 s.
+
 ### Changed
 
 - The examples set an API encryption key, an OTA password and a web server login. Add `api_encryption_key`, `ota_password` and `web_password` to `secrets.yaml`.

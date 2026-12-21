@@ -99,6 +99,13 @@ struct wg_peer_dest {
 };
 
 #include "esp_log.h"
+/* esphome-tailcat: remote access diagnostics. ml_diag.c points this at its writer while the
+ * diagnostics log is on and leaves it NULL otherwise, so this file needs nothing from microlink. */
+void (*wireguardif_diag)(const char *fmt, ...) __attribute__((format(printf, 1, 2))) = NULL;
+/* Read once: the log can be turned off from another task between the test and the call. */
+#define WG_DIAG(...) do { void (*wg_diag_fn)(const char *, ...) = wireguardif_diag; \
+                          if (wg_diag_fn) wg_diag_fn(__VA_ARGS__); } while (0)
+#define WG_DIAG_K4(k) (k)[0], (k)[1], (k)[2], (k)[3]
 
 static const char *WG_TAG = "wg";
 
@@ -534,6 +541,7 @@ static void wireguardif_process_response_message(struct wireguard_device *device
 		wg_hs_unlock();
 		// Packet bad
 		ESP_LOGW(WG_TAG, "Handshake response rejected (crypto check failed)");
+		WG_DIAG("WireGuard: handshake reply rejected (crypto check failed)"); /* esphome-tailcat */
 		return;
 	}
 	wg_state_lock();
@@ -547,6 +555,12 @@ static void wireguardif_process_response_message(struct wireguard_device *device
 
 	// Packet is good — identify the peer
 	uint8_t wg_idx = wireguard_peer_index(device, peer);
+	if (wireguardif_diag) { /* esphome-tailcat */
+		char a[IPADDR_STRLEN_MAX];
+		WG_DIAG("WireGuard: handshake complete with %02x%02x%02x%02x via %s port %u", /* esphome-tailcat */
+		        WG_DIAG_K4(peer->public_key),
+		        ip_addr_isany(addr) ? "relay" : ipaddr_ntoa_r(addr, a, sizeof(a)), port);
+	}
 	ESP_LOGI(WG_TAG, "Handshake complete (initiator): wg_idx=%u key=%02x%02x%02x%02x via %s:%u",
 	       wg_idx,
 	       peer->public_key[0], peer->public_key[1],
@@ -1006,6 +1020,13 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 					}
 					wg_hs_unlock();
 
+					if (wireguardif_diag) { /* esphome-tailcat */
+						char a[IPADDR_STRLEN_MAX];
+						WG_DIAG("WireGuard: handshake from %02x%02x%02x%02x accepted via %s port %u%s", /* esphome-tailcat */
+						        WG_DIAG_K4(dest.public_key),
+						        ip_addr_isany(addr) ? "relay" : ipaddr_ntoa_r(addr, a, sizeof(a)), port,
+						        resp_ok ? "" : ", but the reply could not be built");
+					}
 					ESP_LOGI(WG_TAG, "Handshake initiation accepted (responder): wg_idx=%u key=%02x%02x%02x%02x via %s:%u",
 					       wireguard_peer_index(device, peer),
 					       dest.public_key[0], dest.public_key[1],
@@ -1021,9 +1042,11 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 				} else {
 					wg_hs_unlock();
 					ESP_LOGW(WG_TAG, "Handshake initiation rejected (unknown peer, bad keys or replayed timestamp)");
+					WG_DIAG("WireGuard: handshake rejected (unknown peer, bad keys or replayed timestamp)"); /* esphome-tailcat */
 				}
 			} else {
 				ESP_LOGD(WG_TAG, "Handshake initiation dropped: MAC check failed");
+				WG_DIAG("WireGuard: handshake dropped, not addressed to this unit's key (MAC check failed)"); /* esphome-tailcat */
 			}
 			break;
 

@@ -14,6 +14,7 @@
  */
 
 #include "microlink_internal.h"
+#include "ml_diag.h"   /* esphome-tailcat */
 #include "esp_log.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
@@ -65,6 +66,16 @@ static void route_udp_packet(microlink_t *ml, uint8_t *data, size_t len,
              type == PKT_DISCO ? "DISCO" : type == PKT_STUN ? "STUN" :
              type == PKT_WIREGUARD ? "WG" : "UNK",
              len > 0 ? data[0] : 0xFF);
+
+    /* esphome-tailcat: direct disco and WireGuard handshakes for the diagnostics log (data
+     * packets are not logged: one line each would bury everything else). */
+    if (ml_diag_on && (type == PKT_DISCO || (type == PKT_WIREGUARD && data[0] >= 1 && data[0] <= 3))) {
+        ML_DIAG("Direct: %s from %d.%d.%d.%d:%d (%d bytes)", /* esphome-tailcat */
+                type == PKT_DISCO ? "disco" : data[0] == 1 ? "WireGuard handshake start" :
+                data[0] == 2 ? "WireGuard handshake reply" : "WireGuard cookie",
+                (int)((src_ip >> 24) & 0xFF), (int)((src_ip >> 16) & 0xFF),
+                (int)((src_ip >> 8) & 0xFF), (int)(src_ip & 0xFF), (int)src_port, (int)len);
+    }
 
     ml_rx_packet_t pkt = {
         .data = data,

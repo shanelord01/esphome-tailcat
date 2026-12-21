@@ -27,6 +27,8 @@ set(SRCS
     "src/ml_tailcat_wire.c"
     "src/ml_tailcat_region.c"
     "src/ml_netcheck.c"
+    # esphome-tailcat: remote access diagnostics (VPN Detailed Log)
+    "src/ml_diag.c"
 )
 
 # WireGuard (wireguard-lwip, BSD-3-Clause) is compiled as part of this

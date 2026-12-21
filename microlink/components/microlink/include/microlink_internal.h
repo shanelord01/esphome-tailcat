@@ -474,6 +474,10 @@ typedef struct ml_relay {
     const uint8_t *node_private;
     uint8_t id;                         /* ML_RELAY_*: tags received packets */
     void (*tick)(struct ml_relay *r);   /* each I/O loop if set */
+    /* esphome-tailcat: counts for the diagnostics summary (I/O task only) */
+    uint32_t diag_pkts;                 /* RecvPacket frames */
+    uint32_t diag_other;                /* keepalives, pings and other frames */
+    uint32_t diag_dropped;              /* packets dropped: too large, too short or queue full */
 } ml_relay_t;
 
 /* ============================================================================

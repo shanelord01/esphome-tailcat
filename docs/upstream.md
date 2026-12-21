@@ -40,16 +40,21 @@ The hooks in upstream files, by file:
 
 | File | Hook |
 | --- | --- |
-| `components/tailscale/*` | The `tailcat:` block, the Tailcat entities, and passing the config to microlink. |
-| `microlink/.../CMakeLists.txt` | The Tailcat sources and `esp_http_client`. |
+| `components/tailscale/*` | The `tailcat:` block, the Tailcat entities, passing the config to microlink, and the `debug_log` switch sending `vpn_diag` lines to the ESPHome logger. |
+| `microlink/.../CMakeLists.txt` | The Tailcat sources, `ml_diag.c` and `esp_http_client`. |
 | `include/microlink.h` | Tailcat config fields and calls; `ipn_version`, `preferred_derp_region`, `derp_tls_no_verify`, the netcheck override, `ctrl_port` and the Noise key fetch; key expiry and out-of-memory getters. |
-| `include/microlink_internal.h` | Peer kind, `ml_relay_t`, the relay tag on received packets, `ml->tc`, netcheck and out-of-memory state, prototypes. |
+| `include/microlink_internal.h` | Peer kind, `ml_relay_t`, the relay tag on received packets, `ml->tc`, netcheck and out-of-memory state, prototypes, the per-relay diagnostics counters. |
 | `src/microlink.c` | Tailcat init, start, stop and deinit, rebind, `microlink_send` matching tailnet peers, the component's getters. |
 | `src/ml_coord.c` | `ml_derp_region_from_json`, Tailcat alone instead of the coord loop, `IPNVersion`, the netcheck override after a PING, the out-of-memory count, the Headscale port and `/key` fetch, bounded JSON nesting, the register request wiped, a lost filter update resetting the filter. |
-| `src/ml_derp.c` | Parameterised by `ml_relay_t` (one I/O task per relay), certificate checks per relay, oversized relayed packets dropped. |
-| `src/ml_wg_mgr.c` | Peer kinds, the meow handler, Tailcat identity and keys per peer, slot reservation, IPv6 on the netif. |
+| `src/ml_derp.c` | Parameterised by `ml_relay_t` (one I/O task per relay), certificate checks per relay, oversized relayed packets dropped, diagnostics lines, the quiet-link check and the 5 s write wait. |
+| `src/ml_wg_mgr.c` | Peer kinds, the meow handler, Tailcat identity and keys per peer, slot reservation, IPv6 on the netif, diagnostics lines. |
 | `src/nacl_box.c` | The shared-key cache holds entries for both identities. |
-| `components/wireguard_lwip/*` | A second local identity, IPv6-only peers, and second-identity peers kept to the device itself. |
+| `src/ml_net_io.c` | Diagnostics lines for direct disco and handshake packets. |
+| `components/wireguard_lwip/*` | A second local identity, IPv6-only peers, second-identity peers kept to the device itself, and handshake diagnostics. |
+
+`include/ml_diag.h` and `src/ml_diag.c` are this project's own: the diagnostics log that the hooks
+above write to. The quiet-link check and the 5 s write wait in `src/ml_derp.c` fix upstream
+behaviour and are candidates to offer upstream (ADR 0002).
 
 `src/ml_netcheck.c` is not in upstream microlink: it is the fork's netcheck, kept for the
 `netcheck_override` option and Tailcat's region pick.
