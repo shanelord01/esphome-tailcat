@@ -82,6 +82,14 @@ void ml_tailcat_relay_tick(ml_relay_t *r);   /* Tailcat relay writer, each loop 
 esp_err_t ml_tc_region_init(microlink_t *ml);                  /* from ml_tailcat_init */
 void ml_tc_region_tick(microlink_t *ml, uint64_t now, bool up); /* from ml_tailcat_relay_tick */
 
+/* CallMeMaybe from peer idx, before its addresses are merged (wg_mgr task only). Its list names
+ * every address the client has now, and each client start uses a new port, so a Tailcat client's
+ * addresses that are not in it are dropped: otherwise two starts fill the ML_MAX_ENDPOINTS slots
+ * and later starts stay on the relay. Tailnet peers are left alone (the control server also names
+ * their addresses). False: ignore the message. */
+bool ml_tailcat_accept_endpoints(microlink_t *ml, int idx, const ml_rx_packet_t *pkt,
+                                 const uint8_t *entries, int n);
+
 /* Hooks for ml_wg_mgr.c (wg_mgr task unless noted). */
 bool ml_tailcat_client_allowed(const microlink_t *ml, const uint8_t key[32]);
 uint32_t ml_tailcat_alloc_id(microlink_t *ml);

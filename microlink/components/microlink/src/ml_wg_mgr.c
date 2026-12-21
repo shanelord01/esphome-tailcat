@@ -2212,6 +2212,9 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
              * broadcast, ML_PEER_REQ_HANDSHAKE from microlink_tcp_connect()) -
              * none of them receive-triggered, so none can form this loop. */
 
+            /* esphome-tailcat: a Tailcat client's new list replaces its old one. */
+            if (!ml_tailcat_accept_endpoints(ml, peer_idx, pkt, ep_data, ep_count)) break;
+
             /* Merge each offered endpoint into p->endpoints[] - matching real
              * Tailscale's handleCallMeMaybe(), which updates/inserts into its
              * persistent per-endpoint endpointState map rather than firing an
