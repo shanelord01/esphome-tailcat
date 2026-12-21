@@ -4,12 +4,13 @@
  * Run from microlink/components/microlink:
  *   sed -n '/case DISCO_MSG_CALL_ME_MAYBE:/,/^        break;/p' src/ml_wg_mgr.c > /tmp/cmm_case.inc
  *   sed -n '/^bool ml_tailcat_accept_endpoints(/,/^}/p' src/ml_tailcat.c > /tmp/accept_endpoints.inc
- *   cc -std=gnu11 -Wall -Wextra -Werror -Iinclude -I/tmp test/tailcat_endpoints_test.c \
+ *   cc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude -I/tmp test/tailcat_endpoints_test.c \
  *      src/ml_tailcat_wire.c -o /tmp/tet && /tmp/tet
  */
 #include "ml_tailcat_wire.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define ML_MAX_ENDPOINTS 8
@@ -72,8 +73,8 @@ static size_t phone_list(uint8_t *b, uint16_t port) {
     return 2 + 11 * 18;
 }
 
-/* The same phone's list unsorted, as magicsock sends it: public IPv4, seven IPv6, then local IPv4.
- * The local addresses are past the eighth entry. */
+/* The same addresses with the local IPv4 ones last, past the eighth entry. magicsock lists public
+ * addresses first, with those of the last few minutes, so a long public part does this. */
 static size_t unsorted_list(uint8_t *b, uint16_t port) {
     uint8_t s[2 + 11 * 18];
     phone_list(s, port);
@@ -127,6 +128,40 @@ int main(void) {
     CHECK(phone->endpoint_count == 4);
     CHECK(has(phone, HOME, 50004) && has(phone, LAN, 50004));
 
+    /* A new port with the local addresses last: every IPv4 address is found, on the new port only. */
+    for (uint16_t port = 50005; port < 50009; port++) {
+        receive(&ml, &relay, msg, unsorted_list(msg, port));
+        CHECK(phone->endpoint_count == 4);
+        CHECK(has(phone, HOME, port) && has(phone, LAN, port));
+        CHECK(has(phone, XLAT, port) && has(phone, XLA6, port));
+    }
+
+    /* More usable addresses than the table holds: the first eight, whatever follows. */
+    uint8_t *many = malloc(2 + 12 * 18);   /* exact size, so the sanitiser catches a read past the end */
+    memset(many, 0, 2 + 12 * 18);
+    many[0] = DISCO_MSG_CALL_ME_MAYBE;
+    for (int i = 0; i < 12; i++) {
+        uint8_t *e = many + 2 + i * 18;
+        e[10] = e[11] = 0xff;
+        e[12] = 198; e[13] = 51; e[14] = 100; e[15] = (uint8_t)(i + 1);
+        e[17] = 99;
+    }
+    receive(&ml, &relay, many, 2 + 12 * 18);
+    CHECK(phone->endpoint_count == ML_MAX_ENDPOINTS);
+    CHECK(has(phone, IP(198, 51, 100, 1), 99) && has(phone, IP(198, 51, 100, 8), 99));
+    CHECK(!has(phone, IP(198, 51, 100, 9), 99));
+    free(many);
+
+    /* A cut last entry is not read. */
+    uint8_t *cut = malloc(2 + 2 * 18 - 1);
+    phone_list(msg, 50004);
+    memcpy(cut, msg, 2 + 2 * 18 - 1);
+    receive(&ml, &relay, cut, 2 + 2 * 18 - 1);
+    CHECK(phone->endpoint_count == 1 && has(phone, LAN, 50004));
+    free(cut);
+    receive(&ml, &relay, msg, phone_list(msg, 50004));
+    CHECK(phone->endpoint_count == 4);
+
     /* A copy replayed over UDP, or relayed by another key, changes nothing and pings nothing. */
     ml_rx_packet_t direct = relay, other = relay;
     direct.via_derp = false;
@@ -141,6 +176,14 @@ int main(void) {
     /* An empty list leaves no addresses. */
     receive(&ml, &relay, msg, 2);
     CHECK(phone->endpoint_count == 0);
+
+    /* A tailnet peer's list is read to the eighth entry only, as before. */
+    sender = 1;
+    receive(&ml, &relay, msg, unsorted_list(msg, 52722));
+    CHECK(tailnet->endpoint_count == 1 && has(tailnet, HOME, 52722));
+    tailnet->endpoint_count = 0;
+    sender = 0;
+    n = phone_list(msg, 52722);
 
     /* A tailnet peer keeps every address it had, however the message came, and new ones are added
      * until the table is full. The phone's own list is not touched by it. */
