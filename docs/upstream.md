@@ -3,7 +3,9 @@
 This project started as [esphome-tailscale](https://github.com/Csontikka/esphome-tailscale) by
 Csontikka. Its upstream is now [microlink](https://github.com/CamM2325/microlink) by Cameron
 Malone (`docs/adr/0005`). Csontikka's ESPHome component under `components/tailscale` stays here as
-this project's own code, under its MIT licence and credit, and is no longer tracked. Everything
+this project's own code, under its MIT licence and credit. Both projects are watched for new
+commits, and each commit is evaluated before anything is brought in (see
+[Watching for changes](#watching-for-changes)). Everything
 that comes from either keeps its licence.
 
 The bundled libraries live in `microlink/`. That directory is
@@ -24,6 +26,13 @@ Tailcat server mode follows Tailcat v0.8.0 by Tailscale Inc (BSD 3-Clause,
 
 "Tailscale" is a trademark of Tailscale Inc., and "WireGuard" of Jason A. Donenfeld. Neither
 project is affiliated with or endorses this code.
+
+## Watching for changes
+
+`.github/workflows/check-microlink-update.yml` looks at both projects every Monday and lists any new
+commits in an issue. It changes no code. Evaluate each commit, note in the issue whether to take it,
+and bring the chosen ones in on a branch. Then move that project in `.github/upstream-evaluated.json`
+to the last commit evaluated.
 
 ## What this project adds
 

@@ -400,8 +400,9 @@ void TailscaleComponent::loop() {
     this->state_changed_ = true;
   }
 
-  // Registration failure detection: if microlink is running but never connected after 60s
-  if (this->ml_ != nullptr && !this->is_connected() && this->connection_count_ == 0 &&
+  // Registration failure detection: if microlink is running but never connected after 60s.
+  // Not without an auth key: microlink then runs for Tailcat only.
+  if (this->ml_ != nullptr && this->has_auth_key() && !this->is_connected() && this->connection_count_ == 0 &&
       this->microlink_start_ms_ > 0 && (millis() - this->microlink_start_ms_ > 60000)) {
     if (!this->registration_failed_logged_) {
       this->registration_failed_logged_ = true;
@@ -416,8 +417,8 @@ void TailscaleComponent::loop() {
 #ifdef USE_TEXT_SENSOR
     if (this->setup_status_sensor_ != nullptr) {
       std::string hint = this->auth_key_overridden_
-          ? "Connection failed — check VPN Auth Key Override or submit empty to revert"
-          : "Connection failed — check auth_key in secrets.yaml";
+          ? "Connection failed: check the saved auth key, or save an empty one to go back to the YAML key"
+          : "Connection failed: check auth_key in secrets.yaml";
       if (this->setup_status_sensor_->state != hint) {
         this->setup_status_sensor_->publish_state(hint);
       }
@@ -776,10 +777,10 @@ void TailscaleComponent::publish_state_() {
       std::string hint;
       switch (this->current_state_) {
         case ML_STATE_REGISTERING:
-          hint = "Registering... check auth_key if this persists";
+          hint = "Registering... check the auth key if this persists";
           break;
         case ML_STATE_ERROR:
-          hint = "Connection error — check auth_key and network";
+          hint = "Connection error: check the auth key and the network";
           break;
         case ML_STATE_RECONNECTING:
           hint = "Reconnecting...";
@@ -810,19 +811,19 @@ void TailscaleComponent::publish_state_() {
     if (this->key_expiry_warning_sensor_ != nullptr &&
         this->key_expiry_warning_sensor_->has_state() &&
         this->key_expiry_warning_sensor_->state) {
-      hint = "Node key expires at: ";
+      hint = "Connected, but this device's Tailscale key expires at ";
       if (this->key_expiry_sensor_ != nullptr && !this->key_expiry_sensor_->state.empty()) {
         hint += this->key_expiry_sensor_->state;
       } else {
-        hint += "(unknown)";
+        hint += "an unknown time";
       }
-      hint += " — disable in Tailscale Admin Console or VPN will stop. https://github.com/Csontikka/esphome-tailscale#disable-key-expiry";
+      hint += ". Turn off key expiry for it in the Tailscale admin console, or it will disconnect.";
     } else
 #endif
     if (vpn_ip.empty()) {
       hint = "Waiting for VPN...";
     } else {
-      hint = "If ESPHome is offline in Builder, set use_address: \"" + vpn_ip + "\" in wifi/ethernet — https://github.com/Csontikka/esphome-tailscale#wifi-use-address";
+      hint = "Connected, " + vpn_ip;
     }
     if (this->setup_status_sensor_->state != hint) {
       this->setup_status_sensor_->publish_state(hint);
@@ -1378,10 +1379,10 @@ void TailscaleComponent::publish_auth_key_status_() {
     time_t ts = (time_t)this->runtime_auth_key_ts_;
     localtime_r(&ts, &tm_info);
     char buf[64];
-    strftime(buf, sizeof(buf), "Override (%Y-%m-%d %H:%M)", &tm_info);
+    strftime(buf, sizeof(buf), "Added %Y-%m-%d %H:%M", &tm_info);
     status = buf;
   } else {
-    status = "Override";
+    status = "Saved on the device";
   }
 
   if (this->auth_key_status_sensor_->state != status) {

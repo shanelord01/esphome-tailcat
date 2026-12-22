@@ -78,7 +78,7 @@ Please include the results of these steps in a pull request that touches the net
 ## Changes to upstream code
 
 `components/tailscale/` and `microlink/` come from upstream (see `docs/upstream.md` and
-`docs/adr/0002`). Each upstream release is taken by rebasing this project's commits onto it, so:
+`docs/adr/0002`). Each upstream commit is evaluated first, and only what we choose is brought in, so:
 
 - Put Tailcat code in files of its own. In an upstream file, add only a short hook call into
   that code, marked with an `esphome-tailcat:` comment that says why.

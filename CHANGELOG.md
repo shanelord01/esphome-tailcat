@@ -31,6 +31,8 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ### Changed
 
+- The setup status reads `Connected, <address>` once the device is on the tailnet, instead of a `use_address` tip and a link. The tip is still in the log. The key expiry warning and the failed connection messages are plainer too.
+- The auth key status reads `Added <date and time>` for a key entered at run time, instead of `Override (<date and time>)`.
 - The examples set an API encryption key, an OTA password and a web server login. Add `api_encryption_key`, `ota_password` and `web_password` to `secrets.yaml`.
 
 ## [0.5.38] — 2026-12-06
@@ -1147,4 +1149,4 @@ verified. Treat them as the honest answer to "can I rely on this for X?"
 ---
 
 <!-- Link references for the Keep a Changelog tooling -->
-[Unreleased]: https://github.com/Csontikka/esphome-tailscale/commits/main
+[Unreleased]: https://github.com/shanelord01/esphome-tailcat/commits/main
