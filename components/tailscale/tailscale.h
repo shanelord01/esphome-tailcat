@@ -240,6 +240,9 @@ class TailscaleComponent : public Component {
   uint32_t start_failed_ms_{0};
   uint32_t start_retry_wait_ms_{0};
   bool registration_failed_logged_{false};
+  // esphome-tailcat: the control plane refused the registration (a used-up auth key, or a device
+  // that waits for approval). Until the next connection or a new auth key.
+  std::atomic<bool> auth_refused_{false};
   bool initial_publish_done_{false};
   std::atomic<bool> vpn_stopping_{false};
 

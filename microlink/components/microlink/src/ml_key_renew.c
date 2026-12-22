@@ -39,6 +39,12 @@ static const char *TAG = "ml_key_renew";
  * the clock is wrong. */
 #define DUE_RETRY_MS (60 * 60 * 1000)
 
+/* Past the date by this much, so a clock slightly ahead does not ask too early. */
+#define DUE_MARGIN_S 60
+
+/* The wait after a refused new key: only a new auth key or a longer expiry helps. */
+#define REFUSED_WAIT_MS (5 * 60 * 1000)
+
 typedef struct {
     uint8_t *priv;
     uint8_t *pub;
@@ -164,7 +170,7 @@ bool ml_key_renew_before_register(microlink_t *ml) {
 
 bool ml_key_renew_due(microlink_t *ml, int64_t now_s, uint64_t now_ms) {
     /* A clock that is not set yet reads 1970, before any expiry date. */
-    if (ml->key_expiry_epoch <= 0 || now_s <= ml->key_expiry_epoch) return false;
+    if (ml->key_expiry_epoch <= 0 || now_s <= ml->key_expiry_epoch + DUE_MARGIN_S) return false;
     if (ml->key_renew.asked && now_ms - ml->key_renew.asked_ms < DUE_RETRY_MS) return false;
     ml->key_renew.asked = true;
     ml->key_renew.asked_ms = now_ms;
@@ -231,6 +237,7 @@ bool ml_key_renew_expired(microlink_t *ml) {
         ml_key_renew_settled(ml);
         return false;
     }
+    ml->key_renew.expired = true;
     begin(ml);
     return true;
 }
@@ -239,28 +246,38 @@ void ml_key_renew_refused(microlink_t *ml) {
     if (!ml->key_renew.active) return;
     ESP_LOGW(TAG, "The new node key was not accepted, going back to the old one. The auth key may be used up or expired");
     ml_key_renew_drop(ml);
+    /* Not before the old key was called expired: it may work again. */
+    ml->key_renew.wait = ml->key_renew.expired;
     /* Try the old key next, in case its expiry was extended meanwhile. */
     ml->key_expired = false;
 }
 
-void ml_key_renew_unclear(microlink_t *ml) {
-    if (ml->key_renew.status == 4) ml_key_renew_refused(ml);
+uint32_t ml_key_renew_backoff(microlink_t *ml, uint32_t backoff_ms) {
+    if (!ml->key_renew.wait) return backoff_ms;
+    ml->key_renew.wait = false;
+    return REFUSED_WAIT_MS;
 }
 
-void ml_key_renew_answer(microlink_t *ml, bool authorized, bool unauthorized) {
-    if (!ml->key_renew.active) return;
+bool ml_key_renew_unclear(microlink_t *ml) {
+    if (ml->key_renew.status != 4) return false;
+    ml_key_renew_refused(ml);
+    return true;
+}
+
+bool ml_key_renew_answer(microlink_t *ml, bool authorized, bool unauthorized) {
+    if (!ml->key_renew.active) return false;
     uint8_t st = ml->key_renew.status;
     if (!((authorized && (st == 2 || st == 0)) || (unauthorized && st == 2))) {
-        ml_key_renew_unclear(ml);
-        return;
+        return ml_key_renew_unclear(ml);
     }
     if (run_nvs(save_current, ml) != ESP_OK) {
         /* The candidate stays: the next attempt registers it again and saves it again. */
         ESP_LOGE(TAG, "Could not save the new node key, trying again");
-        return;
+        return false;
     }
     ESP_LOGW(TAG, "New node key accepted and saved");
     ml_key_renew_drop(ml);
     ml->key_renew.saved = false;
     ml->key_renew.restart = true;
+    return false;
 }

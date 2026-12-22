@@ -25,6 +25,10 @@ namespace esphome {
 namespace tailscale {
 
 static const char *const TAG = "tailscale";
+
+// esphome-tailcat: shown while the control plane refuses the registration
+static const char *const AUTH_REFUSED_HINT =
+    "Tailscale refused this device: enter a new auth key, or approve it in the admin console";
 static std::atomic<bool> s_vpn_stopping{false};
 static std::atomic<microlink_t *> s_active_ml{nullptr};
 static std::atomic<bool> s_stop_in_progress{false};
@@ -212,6 +216,7 @@ void TailscaleComponent::detach_and_stop_instance_() {
   // now off: without this a "connected" from the old instance would be
   // reported until a new instance says otherwise - forever, if none starts.
   this->current_state_ = ML_STATE_IDLE;
+  this->auth_refused_ = false;
   this->connected_since_ms_ = 0;
   this->state_changed_ = true;
   if (!this->spawn_stop_task_()) {
@@ -416,7 +421,8 @@ void TailscaleComponent::loop() {
     }
 #ifdef USE_TEXT_SENSOR
     if (this->setup_status_sensor_ != nullptr) {
-      std::string hint = this->auth_key_overridden_
+      std::string hint = this->auth_refused_ ? AUTH_REFUSED_HINT
+          : this->auth_key_overridden_
           ? "Connection failed: check the saved auth key, or save an empty one to go back to the YAML key"
           : "Connection failed: check auth_key in secrets.yaml";
       if (this->setup_status_sensor_->state != hint) {
@@ -555,6 +561,9 @@ void TailscaleComponent::loop() {
         if (this->connection_count_ != this->reconnect_base_count_) {
           ESP_LOGI(TAG, "Reconnect: rebind succeeded");
           this->reconnect_phase_ = RECONNECT_IDLE;
+        } else if (elapsed > RECONNECT_REBIND_TIMEOUT_MS && this->auth_refused_) {
+          ESP_LOGW(TAG, "Reconnect: the control plane refuses the auth key, a restart would not help");
+          this->reconnect_phase_ = RECONNECT_IDLE;
         } else if (elapsed > RECONNECT_REBIND_TIMEOUT_MS) {
           ESP_LOGW(TAG, "Reconnect: rebind did not reconnect in %us, trying full restart...",
                    (unsigned) (RECONNECT_REBIND_TIMEOUT_MS / 1000));
@@ -567,6 +576,9 @@ void TailscaleComponent::loop() {
       case RECONNECT_FULL:
         if (this->is_connected()) {
           ESP_LOGI(TAG, "Reconnect: full restart succeeded");
+          this->reconnect_phase_ = RECONNECT_IDLE;
+        } else if (this->auth_refused_) {
+          ESP_LOGW(TAG, "Reconnect: the control plane refuses the auth key, a reboot would not help");
           this->reconnect_phase_ = RECONNECT_IDLE;
         } else if (elapsed > this->full_restart_timeout_ms_()) {
           ESP_LOGE(TAG, "Reconnect: full restart failed after %us, rebooting device...",
@@ -666,6 +678,7 @@ void TailscaleComponent::state_callback(microlink_t *ml, microlink_state_t state
 
   if (state == ML_STATE_CONNECTED) {
     self->connection_count_++;
+    self->auth_refused_ = false;
     self->connected_since_ms_ = millis();
     self->registration_failed_logged_ = false;
     uint32_t ip = microlink_get_vpn_ip(ml);
@@ -678,6 +691,7 @@ void TailscaleComponent::state_callback(microlink_t *ml, microlink_state_t state
     if (ip != 0)
       self->check_ip_config_(ip_str);
   } else if (state != ML_STATE_CONNECTED) {
+    if (state == ML_STATE_AUTH_FAILED) self->auth_refused_ = true;
     self->connected_since_ms_ = 0;
     self->tailnet_name_.clear();
   }
@@ -775,7 +789,10 @@ void TailscaleComponent::publish_state_() {
     unknown_text(this->peer_status_sensor_);
     if (this->setup_status_sensor_ != nullptr) {
       std::string hint;
-      switch (this->current_state_) {
+      // The state alternates between AUTH_FAILED and RECONNECTING while the key is refused.
+      if (this->auth_refused_ && this->ml_ != nullptr) {
+        hint = AUTH_REFUSED_HINT;
+      } else switch (this->current_state_) {
         case ML_STATE_REGISTERING:
           hint = "Registering... check the auth key if this persists";
           break;
@@ -1368,6 +1385,7 @@ void TailscaleComponent::save_runtime_auth_key_(const std::string &key) {
     this->registration_failed_logged_ = false;
     this->detach_and_stop_instance_();
   }
+  this->auth_refused_ = false;
 }
 
 void TailscaleComponent::publish_auth_key_status_() {

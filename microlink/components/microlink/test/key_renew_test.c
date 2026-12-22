@@ -156,12 +156,15 @@ int main(void) {
     assert(ml_key_renew_before_register(&m) && m.key_renew.active);
     ml_key_renew_refused(&m);
     assert(!m.key_renew.active && !m.key_expired && nv[NEXT].set);
+    assert(ml_key_renew_backoff(&m, 16000) == 16000);   /* the old key may work: ask soon */
 
     /* A map that shows the old key as valid removes the candidate. */
     assert(ml_key_renew_expired(&m));
     ml_key_renew_settled(&m);
     assert(nv[NEXT].set);
-    ml_key_renew_refused(&m);
+    m.key_renew.status = 4;
+    assert(ml_key_renew_unclear(&m));
+    assert(ml_key_renew_backoff(&m, 16000) == 300000 && ml_key_renew_backoff(&m, 16000) == 16000);
     ml_key_renew_settled(&m);
     assert(!nv[NEXT].set && !m.key_renew.saved);
 
@@ -178,10 +181,10 @@ int main(void) {
     m = fresh("k");
     assert(!ml_key_renew_due(&m, 1800000000, 1000));
     m.key_expiry_epoch = 1800000000;
-    assert(!ml_key_renew_due(&m, 5, 1000) && !ml_key_renew_due(&m, 1800000000, 1000));
-    assert(ml_key_renew_due(&m, 1800000001, 1000));
+    assert(!ml_key_renew_due(&m, 5, 1000) && !ml_key_renew_due(&m, 1800000060, 1000));
+    assert(ml_key_renew_due(&m, 1800000061, 1000));
     assert(!m.key_expired && !m.key_renew.active);      /* the control plane decides */
-    assert(!ml_key_renew_due(&m, 1800000061, 61000));
+    assert(!ml_key_renew_due(&m, 1800000121, 61000));
     assert(ml_key_renew_due(&m, 1800003601, 3601000));
     m.key_expiry_epoch = 1815552000;                    /* extended */
     assert(!ml_key_renew_due(&m, 1800009000, 9001000));

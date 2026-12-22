@@ -1436,7 +1436,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
             return ML_REG_PENDING;
         }
         ESP_LOGW(TAG, "No DATA frame in RegisterResponse");
-        if (ml->key_renew.active) { ml_key_renew_unclear(ml); return -1; }   /* esphome-tailcat */
+        if (ml->key_renew.active) return ml_key_renew_unclear(ml) ? ML_REG_AUTH_FAILED : -1;   /* esphome-tailcat */
         /* Not fatal - server may just return headers-only 200 */
         return 0;
     }
@@ -1473,7 +1473,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     } else if (json_offset < 0) {
         ESP_LOGW(TAG, "No '{' found in RegisterResponse data");
         free(resp_buf);
-        if (ml->key_renew.active) { ml_key_renew_unclear(ml); return -1; }   /* esphome-tailcat */
+        if (ml->key_renew.active) return ml_key_renew_unclear(ml) ? ML_REG_AUTH_FAILED : -1;   /* esphome-tailcat */
         return 0;
     }
 
@@ -1487,7 +1487,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         ESP_LOGW(TAG, "First 100 chars: %.100s", parse_start);
         parse_start[parse_len] = saved;
         free(resp_buf);
-        if (ml->key_renew.active) { ml_key_renew_unclear(ml); return -1; }   /* esphome-tailcat */
+        if (ml->key_renew.active) return ml_key_renew_unclear(ml) ? ML_REG_AUTH_FAILED : -1;   /* esphome-tailcat */
         return 0;  /* Not fatal - we'll get peers in MapResponse */
     }
     parse_start[parse_len] = saved;
@@ -1550,9 +1550,9 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         set_auth_url(ml, NULL);
     }
     if (ml->key_renew.active) {   /* esphome-tailcat: the instance is restarted with the new key */
-        ml_key_renew_answer(ml, is_authorized, false);
+        bool refused = ml_key_renew_answer(ml, is_authorized, false);
         cJSON_Delete(resp_json);
-        return -1;
+        return refused ? ML_REG_AUTH_FAILED : -1;
     }
 
     /* Extract our VPN IP from Node.Addresses */
@@ -3734,6 +3734,7 @@ void ml_coord_task(void *arg) {
             {
                 uint32_t backoff_ms = 1000 << (reconnect_attempts > 4 ? 4 : reconnect_attempts);
                 if (backoff_ms > ML_CTRL_BACKOFF_MAX_MS) backoff_ms = ML_CTRL_BACKOFF_MAX_MS;
+                backoff_ms = ml_key_renew_backoff(ml, backoff_ms);   /* esphome-tailcat */
 
                 ESP_LOGI(TAG, "Reconnecting in %lu ms (attempt %d)",
                          (unsigned long)backoff_ms, reconnect_attempts + 1);

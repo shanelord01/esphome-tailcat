@@ -24,12 +24,17 @@ bool ml_key_renew_expired(microlink_t *ml);
 /* The control plane refused the registration: back to the old key. */
 void ml_key_renew_refused(microlink_t *ml);
 
-/* No usable answer. A 4xx status counts as a refusal, otherwise the candidate is sent again. */
-void ml_key_renew_unclear(microlink_t *ml);
+/* No usable answer. A 4xx status counts as a refusal, otherwise the candidate is sent again.
+ * True: refused. */
+bool ml_key_renew_unclear(microlink_t *ml);
 
 /* The answer had no error and no login URL. If it shows that the control plane took the candidate
- * (authorized, or waiting for approval with a 2xx status), saves it and asks for a restart. */
-void ml_key_renew_answer(microlink_t *ml, bool authorized, bool unauthorized);
+ * (authorized, or waiting for approval with a 2xx status), saves it and asks for a restart.
+ * True: refused. */
+bool ml_key_renew_answer(microlink_t *ml, bool authorized, bool unauthorized);
+
+/* How long to wait before the next connection: longer, once, after a refused new key. */
+uint32_t ml_key_renew_backoff(microlink_t *ml, uint32_t backoff_ms);
 
 /* While connected: true if the expiry date has passed by the clock (Unix time), so the node has to
  * register again. At most once an hour. */

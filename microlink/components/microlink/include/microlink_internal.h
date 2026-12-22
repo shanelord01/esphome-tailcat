@@ -666,6 +666,8 @@ struct microlink_s {
         bool saved;                 /* one is in NVS */
         bool asked;                 /* the expiry date has made the node register again... */
         uint64_t asked_ms;          /* ...at this uptime */
+        bool expired;               /* the control plane has called the current key expired */
+        bool wait;                  /* the new key was refused: wait longer before the next try */
         bool checked;               /* looked for one saved before a restart */
         uint8_t status;             /* first digit of the last answer's HTTP status, 0 = not known */
         volatile bool restart;      /* it is saved, the instance has to be restarted */
