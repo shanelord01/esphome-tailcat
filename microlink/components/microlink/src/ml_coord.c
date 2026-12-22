@@ -38,6 +38,7 @@
 #include "esp_http_client.h"   /* esphome-tailcat: control plane Noise key */
 #include "esp_crt_bundle.h"
 #include <string.h>
+#include <time.h>   /* esphome-tailcat */
 #include <errno.h>
 
 static const char *TAG = "ml_coord";
@@ -3662,10 +3663,12 @@ void ml_coord_task(void *arg) {
                             state = COORD_RECONNECTING;
                             break;
                         }
-                        /* Warn 1 hour before expiry (rough uptime-based check) */
-                        /* Note: key_expiry_epoch is absolute Unix time, we compare with
-                         * approximate boot-relative time. For accurate check we'd need
-                         * SNTP, but this catches the Expired flag from the server. */
+                        /* esphome-tailcat: the server sends the date, not always the flag */
+                        if (ml_key_renew_due(ml, (int64_t)time(NULL), now)) {
+                            ESP_LOGW(TAG, "The node key's expiry date has passed, registering again");
+                            state = COORD_RECONNECTING;
+                            break;
+                        }
                     }
                 }
 

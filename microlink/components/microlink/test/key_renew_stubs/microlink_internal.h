@@ -6,8 +6,9 @@
 typedef struct {
     uint8_t wg_private_key[32], wg_public_key[32];
     bool key_expired;
+    int64_t key_expiry_epoch;
     struct { const char *auth_key; } config;
-    struct { uint8_t priv[32], pub[32]; bool active, saved, checked; uint8_t status; volatile bool restart; } key_renew;
+    struct { uint8_t priv[32], pub[32]; bool active, saved, checked, asked; uint64_t asked_ms; uint8_t status; volatile bool restart; } key_renew;
 } microlink_t;
 typedef int esp_err_t;
 typedef int nvs_handle_t;

@@ -3,7 +3,9 @@
  * @brief esphome-tailcat: replaces an expired node key
  *
  * The control plane answers a registration with NodeKeyExpired when the node key has expired, and
- * expects a new key. The new key is a candidate until the control plane has accepted it:
+ * expects a new key. A connected node is only told the date, so ml_key_renew_due() compares it with
+ * the clock and has the node register again. The control plane decides, so a wrong clock costs a
+ * reconnect and not a good key. The new key is a candidate until the control plane has accepted it:
  *
  * - It is saved as "wg_next" before it is first sent, so an answer lost to a power cut does not
  *   lose a key the control plane already knows. It is tried first after a restart.
@@ -32,6 +34,10 @@ static const char *TAG = "ml_key_renew";
 #define KEY_PRIVATE   "wg_private"
 #define KEY_PUBLIC    "wg_public"
 #define KEY_NEXT      "wg_next"
+
+/* How soon the date may cause another registration: a key the control plane still accepts means
+ * the clock is wrong. */
+#define DUE_RETRY_MS (60 * 60 * 1000)
 
 typedef struct {
     uint8_t *priv;
@@ -153,6 +159,15 @@ bool ml_key_renew_before_register(microlink_t *ml) {
         }
         ml->key_renew.saved = true;
     }
+    return true;
+}
+
+bool ml_key_renew_due(microlink_t *ml, int64_t now_s, uint64_t now_ms) {
+    /* A clock that is not set yet reads 1970, before any expiry date. */
+    if (ml->key_expiry_epoch <= 0 || now_s <= ml->key_expiry_epoch) return false;
+    if (ml->key_renew.asked && now_ms - ml->key_renew.asked_ms < DUE_RETRY_MS) return false;
+    ml->key_renew.asked = true;
+    ml->key_renew.asked_ms = now_ms;
     return true;
 }
 

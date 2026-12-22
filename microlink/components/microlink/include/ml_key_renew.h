@@ -31,6 +31,10 @@ void ml_key_renew_unclear(microlink_t *ml);
  * (authorized, or waiting for approval with a 2xx status), saves it and asks for a restart. */
 void ml_key_renew_answer(microlink_t *ml, bool authorized, bool unauthorized);
 
+/* While connected: true if the expiry date has passed by the clock (Unix time), so the node has to
+ * register again. At most once an hour. */
+bool ml_key_renew_due(microlink_t *ml, int64_t now_s, uint64_t now_ms);
+
 /* A map shows the current key as valid: a saved candidate is no longer wanted. */
 void ml_key_renew_settled(microlink_t *ml);
 

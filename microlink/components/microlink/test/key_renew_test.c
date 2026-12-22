@@ -174,6 +174,18 @@ int main(void) {
     /* A new key called expired as well is forgotten. */
     assert(ml_key_renew_expired(&m) && ml_key_renew_before_register(&m) && nv[NEXT].set);
     assert(!ml_key_renew_expired(&m) && !m.key_renew.active && !nv[NEXT].set);
+    /* The date: not without one, not before it, not with a clock that is not set. Then hourly. */
+    m = fresh("k");
+    assert(!ml_key_renew_due(&m, 1800000000, 1000));
+    m.key_expiry_epoch = 1800000000;
+    assert(!ml_key_renew_due(&m, 5, 1000) && !ml_key_renew_due(&m, 1800000000, 1000));
+    assert(ml_key_renew_due(&m, 1800000001, 1000));
+    assert(!m.key_expired && !m.key_renew.active);      /* the control plane decides */
+    assert(!ml_key_renew_due(&m, 1800000061, 61000));
+    assert(ml_key_renew_due(&m, 1800003601, 3601000));
+    m.key_expiry_epoch = 1815552000;                    /* extended */
+    assert(!ml_key_renew_due(&m, 1800009000, 9001000));
+
     puts("key_renew: ok");
     return 0;
 }

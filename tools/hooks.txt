@@ -16,7 +16,7 @@ microlink/components/microlink/components/wireguard_lwip/src/wireguard-platform-
 microlink/components/microlink/include/microlink.h  11
 microlink/components/microlink/include/microlink_internal.h  18
 microlink/components/microlink/src/microlink.c  19  ml->key_renew.restart
-microlink/components/microlink/src/ml_coord.c  48  ml_key_renew_expired(ml)
+microlink/components/microlink/src/ml_coord.c  50  ml_key_renew_expired(ml)
 microlink/components/microlink/src/ml_derp.c  46
 microlink/components/microlink/src/ml_wg_mgr.c  57  ml_tailcat_accept_endpoints(ml
 microlink/components/microlink/src/ml_net_io.c  3
