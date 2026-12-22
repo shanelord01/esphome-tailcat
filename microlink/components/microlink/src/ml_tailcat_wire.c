@@ -200,6 +200,16 @@ void ml_tc_encode_meowed(uint8_t out[ML_TC_MEOWED_LEN]) {
     out[4] = 0x02;
 }
 
+bool ml_tc_cmm_offers(const uint8_t *entries, int n, uint32_t ip, uint16_t port) {
+    const uint8_t want[18] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff,
+                               (uint8_t)(ip >> 24), (uint8_t)(ip >> 16), (uint8_t)(ip >> 8), (uint8_t)ip,
+                               (uint8_t)(port >> 8), (uint8_t)port };
+    for (int i = 0; i < n; i++) {
+        if (memcmp(entries + i * 18, want, sizeof(want)) == 0) return true;
+    }
+    return false;
+}
+
 /* ---- Keys ------------------------------------------------------------------------- */
 
 bool ml_tc_key_equal(const uint8_t a[ML_TC_KEY_LEN], const uint8_t b[ML_TC_KEY_LEN]) {

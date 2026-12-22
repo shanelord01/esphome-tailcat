@@ -69,6 +69,10 @@ bool ml_tc_parse_meow_ping(const uint8_t *pkt, size_t len,
 /* Writes the 5-byte meowed packet. */
 void ml_tc_encode_meowed(uint8_t out[ML_TC_MEOWED_LEN]);
 
+/* True if ip:port (host byte order) is one of the n entries of a CallMeMaybe, each a 16-byte
+ * address (IPv4 as ::ffff:a.b.c.d) and a big-endian port. */
+bool ml_tc_cmm_offers(const uint8_t *entries, int n, uint32_t ip, uint16_t port);
+
 /* Constant-time comparison of two 32-byte keys. */
 bool ml_tc_key_equal(const uint8_t a[ML_TC_KEY_LEN], const uint8_t b[ML_TC_KEY_LEN]);
 
