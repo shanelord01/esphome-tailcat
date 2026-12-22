@@ -23,7 +23,7 @@ its own keys and relay.
 
 Tested on a Freenove ESP32-S3 (octal PSRAM). The first column is the build before the move to
 CamM2325 microlink (ESPHome 2026.11.3, ESP-IDF 5.5.6, Tailcat v0.8.0 client on macOS). The second
-is this base (ESPHome 2026.12.1, ESP-IDF 6.1.1), tested without a Tailcat client so far.
+is this base (ESPHome 2026.12.1, ESP-IDF 6.1.1), with the same Tailcat client.
 
 | What | Before the move | This base |
 | --- | --- | --- |
@@ -36,6 +36,8 @@ is this base (ESPHome 2026.12.1, ESP-IDF 6.1.1), tested without a Tailcat client
 | Tailnet ACL allowing only tcp 80: HTTP answers and ping gets no reply, also after the VPN switch is turned off and on | Not tested | Works |
 | 35 minutes side by side: free memory steady, no restarts | Not tested | Works |
 | Tailnet peers fill the peer table: a Tailcat client still gets a slot | Works | Works |
+| `netcheck_override`: home relay moved from region 9 to Sydney (5) a few seconds after connecting, control connection stays up | Not recorded | Works |
+| Task stacks, side by side with Tailcat: lowest free stack over two boots (4 and 10 minutes) | Not tested | `ml_coord` 3.5 KB of 12 KB, `ml_derp_tx` 9.4 KB of 14 KB, `ml_tc_relay` 9.4 KB of 14 KB, `ml_wg_mgr` 4.8 KB of 8 KB, `ml_net_io` 4.7 KB of 8 KB |
 | Re-pair button: new region, new address, old address stops answering | Works | Works |
 | Reset identity button: new keys, new address, tailnet unaffected | Works | Works |
 | A saved auth key is ignored by a build without the `auth_key` text entity | Not tested | Works |
