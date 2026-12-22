@@ -187,6 +187,8 @@ within 20 s. A connection the network dropped (a NAT entry that timed out, a mob
 moved) is replaced instead of losing every relayed packet until a send happens to fail. A write to
 a relay may make no progress for up to 5 s before the connection is given up: on a lossy mobile
 link a resent TCP segment often holds the send buffer full for over a second.
+If the Tailcat relay cannot be reached after three tries, the device asks it to connect again
+5 s later, then waits twice as long each time up to 60 s, until the connection is back.
 
 Tailcat's tunnel is IPv6 only. The device gets `fd7a:115c:a1e0::/48` plus the first 10 bytes of
 its key as its tunnel address, and each client gets the same from its own key. Details, and the
