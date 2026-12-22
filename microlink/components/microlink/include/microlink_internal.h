@@ -657,6 +657,17 @@ struct microlink_s {
     /* Key expiry (parsed from MapResponse self-node) */
     int64_t key_expiry_epoch;       /* Unix epoch seconds, 0 = no expiry */
     bool key_expired;               /* true if Node.Expired == true */
+    /* esphome-tailcat: replacing an expired node key, see ml_key_renew.c (coord task only,
+     * apart from restart) */
+    struct {
+        uint8_t priv[32];
+        uint8_t pub[32];
+        bool active;                /* a new key is waiting for the control plane to accept it */
+        bool saved;                 /* one is in NVS */
+        bool checked;               /* looked for one saved before a restart */
+        uint8_t status;             /* first digit of the last answer's HTTP status, 0 = not known */
+        volatile bool restart;      /* it is saved, the instance has to be restarted */
+    } key_renew;
 
     /* Resolved timing (set during init from config, 0 = default) */
     uint32_t t_disco_heartbeat_ms;

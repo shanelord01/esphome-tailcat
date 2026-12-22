@@ -75,6 +75,25 @@ static uint64_t ts_load_floor(void) {
     return v;
 }
 
+/* esphome-tailcat: firmware before the ts_floor scheme kept a per-boot base in the
+ * "microlink" namespace as "wg_tai_base", moved a day ahead on every boot without synced time, so
+ * it can be ahead of real time. Peers have seen base + uptime from it. Start 30 days above it
+ * (that firmware assumed a boot ran under a day), so the first unsynced boot after an update is
+ * not dropped as a replay. Being ahead costs nothing: peers only want each stamp newer. Returns 0
+ * when there is no old base. */
+static uint64_t ts_load_legacy_base(void) {
+    nvs_handle_t h;
+    uint64_t v = 0;
+    size_t sz = sizeof(v);
+    if (nvs_open("microlink", NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_blob(h, "wg_tai_base", &v, &sz) != ESP_OK || sz != sizeof(v)) {
+            v = 0;
+        }
+        nvs_close(h);
+    }
+    return v ? v + 30ULL * 86400ULL : 0;
+}
+
 static esp_err_t ts_store_floor(uint64_t v) {
     nvs_handle_t h;
     esp_err_t err = nvs_open(WG_TS_NVS_NAMESPACE, NVS_READWRITE, &h);
@@ -95,6 +114,10 @@ void wireguard_tai64n_now(uint8_t *output) {
          * computes the same base. */
         uint64_t floor = ts_load_floor();
         uint64_t base = floor ? floor + WG_TS_SAVE_INTERVAL_S + 1 : WG_TS_FIRST_BOOT_BASE;
+        if (!floor) {  /* esphome-tailcat: first boot after an update, see ts_load_legacy_base */
+            uint64_t legacy = ts_load_legacy_base();
+            if (legacy > base) base = legacy;
+        }
         portENTER_CRITICAL(&s_ts_lock);
         if (!s_ts_ready) {
             s_ts_base = base;

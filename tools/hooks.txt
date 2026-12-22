@@ -12,14 +12,15 @@ microlink/components/microlink/components/wireguard_lwip/src/wireguard.c  4
 microlink/components/microlink/components/wireguard_lwip/src/wireguard.h  6
 microlink/components/microlink/components/wireguard_lwip/src/wireguardif.c  15
 microlink/components/microlink/components/wireguard_lwip/src/wireguardif.h  3
-microlink/components/microlink/include/microlink.h  10
-microlink/components/microlink/include/microlink_internal.h  17
-microlink/components/microlink/src/microlink.c  15
-microlink/components/microlink/src/ml_coord.c  29
+microlink/components/microlink/components/wireguard_lwip/src/wireguard-platform-esp32.c  2  ts_load_legacy_base()
+microlink/components/microlink/include/microlink.h  11
+microlink/components/microlink/include/microlink_internal.h  18
+microlink/components/microlink/src/microlink.c  19  ml->key_renew.restart
+microlink/components/microlink/src/ml_coord.c  48  ml_key_renew_expired(ml)
 microlink/components/microlink/src/ml_derp.c  46
 microlink/components/microlink/src/ml_wg_mgr.c  54  ml_tailcat_accept_endpoints(ml
 microlink/components/microlink/src/ml_net_io.c  3
-microlink/components/microlink/src/nacl_box.c  2
+microlink/components/microlink/src/nacl_box.c  3
 microlink/components/microlink/src/ml_filter.c  9
 microlink/components/microlink/include/ml_filter.h  1
-microlink/components/microlink/CMakeLists.txt  3  src/ml_tailcat.c src/ml_tailcat_wire.c src/ml_diag.c src/ml_tailcat_region.c src/ml_netcheck.c esp_http_client
+microlink/components/microlink/CMakeLists.txt  4  src/ml_key_renew.c src/ml_tailcat.c src/ml_tailcat_wire.c src/ml_diag.c src/ml_tailcat_region.c src/ml_netcheck.c esp_http_client

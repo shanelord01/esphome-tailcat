@@ -29,6 +29,8 @@ set(SRCS
     "src/ml_netcheck.c"
     # esphome-tailcat: remote access diagnostics (VPN Detailed Log)
     "src/ml_diag.c"
+    # esphome-tailcat: replaces an expired node key
+    "src/ml_key_renew.c"
 )
 
 # WireGuard (wireguard-lwip, BSD-3-Clause) is compiled as part of this

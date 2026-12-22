@@ -259,8 +259,8 @@ uint32_t microlink_get_vpn_ip(const microlink_t *ml);
 /* esphome-tailcat: for the ESPHome component. */
 /* Node key expiry (Unix seconds), 0 = none or not known yet. */
 int64_t microlink_get_key_expiry(const microlink_t *ml);
-/* True when only a new instance can recover (never set here: an expired key re-registers
- * in place). */
+/* True when only a new instance can recover: an expired node key was replaced and the new one is
+ * saved. Destroy this instance and create another. */
 bool microlink_restart_requested(const microlink_t *ml);
 /* Control sessions in a row that ended for lack of memory for the tailnet map (after the
  * first connect), and whether the map is stale for lack of memory (never: every reconnect
@@ -347,7 +347,8 @@ int microlink_get_peer_count(const microlink_t *ml);
  * @param ml Handle
  * @param index Peer index (0 to peer_count-1)
  * @param info Output peer info (copied)
- * @return ESP_OK if valid index
+ * @return ESP_OK, ESP_ERR_NOT_FOUND for an empty slot (esphome-tailcat: a removed peer leaves one,
+ *         and microlink_get_peer_count() counts slots), or an error for a bad index
  */
 esp_err_t microlink_get_peer_info(const microlink_t *ml, int index, microlink_peer_info_t *info);
 

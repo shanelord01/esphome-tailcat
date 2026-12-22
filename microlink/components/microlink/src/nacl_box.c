@@ -456,7 +456,12 @@ int nacl_box_beforenm(uint8_t *shared_key,
  * active peers than slots, and a miss costs exactly what the old path did.
  * ------------------------------------------------------------------------- */
 
+/* esphome-tailcat: room for every peer when max_peers is raised. */
+#if defined(CONFIG_ML_MAX_PEERS) && CONFIG_ML_MAX_PEERS > 16
+#define NACL_SHARED_CACHE_SLOTS (CONFIG_ML_MAX_PEERS + 8)
+#else
 #define NACL_SHARED_CACHE_SLOTS 24
+#endif
 
 static struct {
     uint8_t peer_pk[32];
