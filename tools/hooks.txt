@@ -17,7 +17,7 @@ microlink/components/microlink/include/microlink_internal.h  17
 microlink/components/microlink/src/microlink.c  15
 microlink/components/microlink/src/ml_coord.c  29
 microlink/components/microlink/src/ml_derp.c  46
-microlink/components/microlink/src/ml_wg_mgr.c  52
+microlink/components/microlink/src/ml_wg_mgr.c  54  ml_tailcat_accept_endpoints(ml
 microlink/components/microlink/src/ml_net_io.c  3
 microlink/components/microlink/src/nacl_box.c  2
 microlink/components/microlink/src/ml_filter.c  9

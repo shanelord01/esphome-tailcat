@@ -30,6 +30,15 @@ jobs:
              test/tailcat_wire_test.c src/ml_tailcat_wire.c -o /tmp/tailcat_wire_test
           /tmp/tailcat_wire_test
 
+      - name: Host test, a Tailcat client's addresses
+        working-directory: microlink/components/microlink
+        run: |
+          sed -n '/case DISCO_MSG_CALL_ME_MAYBE:/,/^        break;/p' src/ml_wg_mgr.c > /tmp/cmm_case.inc
+          sed -n '/^bool ml_tailcat_accept_endpoints(/,/^}/p' src/ml_tailcat.c > /tmp/accept_endpoints.inc
+          cc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude -I/tmp \
+             test/tailcat_endpoints_test.c src/ml_tailcat_wire.c -o /tmp/tailcat_endpoints_test
+          /tmp/tailcat_endpoints_test
+
       - name: Host test, second WireGuard identity
         # x25519.c's mul() reads only nb limbs of its third argument, which GCC can't see.
         working-directory: microlink/components/microlink
