@@ -9,8 +9,10 @@
 #include "nacl_box.h"
 #include "x25519.h"
 #include <string.h>
+#include <stdlib.h>   /* esphome-tailcat: free */
 #include <stdbool.h>
 #include "freertos/FreeRTOS.h"
+#include "microlink_internal.h"   /* esphome-tailcat: ml_psram_calloc */
 
 /* ============================================================================
  * Salsa20 Core (different quarter round than ChaCha20)
@@ -458,17 +460,26 @@ int nacl_box_beforenm(uint8_t *shared_key,
 
 /* esphome-tailcat: room for every peer when max_peers is raised. */
 #if defined(CONFIG_ML_MAX_PEERS) && CONFIG_ML_MAX_PEERS > 16
-#define NACL_SHARED_CACHE_SLOTS (CONFIG_ML_MAX_PEERS + 8)
+#define NACL_SHARED_CACHE_SIZE (CONFIG_ML_MAX_PEERS + 8)
 #else
-#define NACL_SHARED_CACHE_SLOTS 24
+#define NACL_SHARED_CACHE_SIZE 24
 #endif
 
-static struct {
+/* esphome-tailcat: with PSRAM the cache is in it, made at first use, and every call computes its
+ * key if that fails. Without CONFIG_SPIRAM it is static. */
+struct shared_cache_entry {
     uint8_t peer_pk[32];
     uint8_t shared_key[32];
     uint8_t owner;      /* esphome-tailcat: index into s_shared_cache_owner_sk */
     bool    valid;
-} s_shared_cache[NACL_SHARED_CACHE_SLOTS];
+};
+#ifdef CONFIG_SPIRAM
+static struct shared_cache_entry *s_shared_cache;
+#else
+static struct shared_cache_entry s_shared_cache_table[NACL_SHARED_CACHE_SIZE];
+static struct shared_cache_entry *s_shared_cache = s_shared_cache_table;
+#endif
+#define NACL_SHARED_CACHE_SLOTS (s_shared_cache ? NACL_SHARED_CACHE_SIZE : 0)
 
 static int s_shared_cache_next;
 
@@ -511,7 +522,13 @@ int nacl_box_shared_get(uint8_t *shared_key,
      * a shared secret derived from the OLD key and DISCO would silently stop
      * working. Flush when the owning secret key changes. */
     bool hit = false;
+    struct shared_cache_entry *fresh = NULL;   /* esphome-tailcat: no allocation under the lock */
+    if (!s_shared_cache) fresh = ml_psram_calloc(NACL_SHARED_CACHE_SIZE, sizeof(*fresh));
     taskENTER_CRITICAL(&s_shared_cache_lock);
+    if (!s_shared_cache) {
+        s_shared_cache = fresh;
+        fresh = NULL;
+    }
     const int owner = shared_cache_owner(our_sk, true);
     for (int i = 0; i < NACL_SHARED_CACHE_SLOTS; i++) {
         if (s_shared_cache[i].valid && s_shared_cache[i].owner == owner &&
@@ -522,6 +539,7 @@ int nacl_box_shared_get(uint8_t *shared_key,
         }
     }
     taskEXIT_CRITICAL(&s_shared_cache_lock);
+    free(fresh);   /* another task was first */
     if (hit) return 0;
 
     int ret = nacl_box_beforenm(shared_key, peer_pk, our_sk);
@@ -529,7 +547,7 @@ int nacl_box_shared_get(uint8_t *shared_key,
 
     taskENTER_CRITICAL(&s_shared_cache_lock);
     const int owner_now = shared_cache_owner(our_sk, false);
-    if (owner_now >= 0) {
+    if (owner_now >= 0 && s_shared_cache) {
         int slot = s_shared_cache_next;
         s_shared_cache_next = (s_shared_cache_next + 1) % NACL_SHARED_CACHE_SLOTS;
         memcpy(s_shared_cache[slot].peer_pk, peer_pk, 32);
@@ -543,7 +561,7 @@ int nacl_box_shared_get(uint8_t *shared_key,
 
 void nacl_box_shared_cache_wipe(void) {
     taskENTER_CRITICAL(&s_shared_cache_lock);
-    memset(s_shared_cache, 0, sizeof(s_shared_cache));
+    if (s_shared_cache) memset(s_shared_cache, 0, NACL_SHARED_CACHE_SIZE * sizeof(*s_shared_cache));
     memset(s_shared_cache_owner_sk, 0, sizeof(s_shared_cache_owner_sk));
     s_shared_cache_owner_next = 0;
     s_shared_cache_next = 0;

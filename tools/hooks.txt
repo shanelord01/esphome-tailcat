@@ -18,9 +18,9 @@ microlink/components/microlink/include/microlink_internal.h  18
 microlink/components/microlink/src/microlink.c  19  ml->key_renew.restart
 microlink/components/microlink/src/ml_coord.c  48  ml_key_renew_expired(ml)
 microlink/components/microlink/src/ml_derp.c  46
-microlink/components/microlink/src/ml_wg_mgr.c  54  ml_tailcat_accept_endpoints(ml
+microlink/components/microlink/src/ml_wg_mgr.c  57  ml_tailcat_accept_endpoints(ml
 microlink/components/microlink/src/ml_net_io.c  3
-microlink/components/microlink/src/nacl_box.c  3
+microlink/components/microlink/src/nacl_box.c  7
 microlink/components/microlink/src/ml_filter.c  9
 microlink/components/microlink/include/ml_filter.h  1
 microlink/components/microlink/CMakeLists.txt  4  src/ml_key_renew.c src/ml_tailcat.c src/ml_tailcat_wire.c src/ml_diag.c src/ml_tailcat_region.c src/ml_netcheck.c esp_http_client

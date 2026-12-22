@@ -93,8 +93,16 @@ typedef struct {
  * via DERP, and an unanswered probe holds its slot for
  * ML_DISCO_PING_TIMEOUT_MS. When the table is full the oldest probe is
  * evicted (see disco_build_ping). */
-#define MAX_PENDING_PROBES ((ML_MAX_PEERS * 4) > 64 ? (ML_MAX_PEERS * 4) : 64)
-static disco_probe_t pending_probes[MAX_PENDING_PROBES];
+/* esphome-tailcat: with PSRAM the table is in it, made by ml_wg_mgr_task(), and has no slots
+ * before that. Without CONFIG_SPIRAM it is static. */
+#define PENDING_PROBE_SLOTS ((ML_MAX_PEERS * 4) > 64 ? (ML_MAX_PEERS * 4) : 64)
+#ifdef CONFIG_SPIRAM
+static disco_probe_t *pending_probes;
+#else
+static disco_probe_t s_probe_table[PENDING_PROBE_SLOTS];
+static disco_probe_t *pending_probes = s_probe_table;
+#endif
+#define MAX_PENDING_PROBES (pending_probes ? PENDING_PROBE_SLOTS : 0)
 static uint32_t s_disco_round;
 
 static uint32_t disco_new_round(void) {
@@ -1552,6 +1560,7 @@ static void disco_build_ping(microlink_t *ml, int peer_idx, uint32_t round,
      * dropping this one: dropping the new probe left a heartbeat pong
      * unmatched, trust expired and the peer flapped to DERP and back, while
      * the oldest probe is the one least likely to still be answered. */
+    if (!pending_probes) return;   /* esphome-tailcat */
     int slot = -1;
     int oldest = 0;
     for (int i = 0; i < MAX_PENDING_PROBES; i++) {
@@ -2842,7 +2851,10 @@ void ml_wg_mgr_task(void *arg) {
     ESP_LOGI(TAG, "WG Manager task started (Core %d)", xPortGetCoreID());
 
     /* Initialize probe tracking (module statics survive a stop/start) */
-    memset(pending_probes, 0, sizeof(pending_probes));
+    /* esphome-tailcat: kept for the next start, so there is one table at most */
+    if (!pending_probes) pending_probes = ml_psram_calloc(PENDING_PROBE_SLOTS, sizeof(*pending_probes));
+    if (pending_probes) memset(pending_probes, 0, PENDING_PROBE_SLOTS * sizeof(*pending_probes));
+    else ESP_LOGE(TAG, "No memory for the probe table: relayed paths only");
     s_disco_round = 0;
     disco_probe_start_idx = 0;
 
@@ -3018,7 +3030,7 @@ void ml_wg_mgr_task(void *arg) {
     }
     /* wg_mgr is the only DISCO user: drop the cached shared keys and the
      * cache's copy of our disco private key, which would otherwise outlive
-     * microlink_destroy() in static RAM. */
+     * microlink_destroy(). */
     nacl_box_shared_cache_wipe();
 
     ESP_LOGI(TAG, "WG Manager task exiting");

@@ -56,8 +56,8 @@ The hooks in upstream files, by file:
 | `src/microlink.c` | Tailcat init, start, stop and deinit, rebind, `microlink_send` matching tailnet peers, the component's getters, empty peer slots reported as not found, the node public key derived at load. |
 | `src/ml_coord.c` | `ml_derp_region_from_json`, Tailcat alone instead of the coord loop, `IPNVersion`, the netcheck override after a PING, the out-of-memory count, the Headscale port and `/key` fetch, bounded JSON nesting, the register request wiped, a lost filter update resetting the filter, an expired node key replaced (`ml_key_renew.c`), the key expiry date cleared when expiry is turned off and read from long-poll updates too. |
 | `src/ml_derp.c` | Parameterised by `ml_relay_t` (one I/O task per relay), certificate checks per relay, oversized relayed packets dropped, diagnostics lines, the quiet-link check and the 5 s write wait. |
-| `src/ml_wg_mgr.c` | Peer kinds, the meow handler, Tailcat identity and keys per peer, slot reservation, IPv6 on the netif, diagnostics lines. |
-| `src/nacl_box.c` | The shared-key cache holds entries for both identities and grows with `max_peers`. |
+| `src/ml_wg_mgr.c` | Peer kinds, the meow handler, Tailcat identity and keys per peer, slot reservation, IPv6 on the netif, diagnostics lines, the probe table in PSRAM. |
+| `src/nacl_box.c` | The shared-key cache holds entries for both identities, grows with `max_peers` and is in PSRAM. |
 | `src/ml_net_io.c` | Diagnostics lines for direct disco and handshake packets. |
 | `components/wireguard_lwip/*` | A second local identity, IPv6-only peers, second-identity peers kept to the device itself, handshake diagnostics, and handshake timestamps starting above the ones older firmware saved. |
 
