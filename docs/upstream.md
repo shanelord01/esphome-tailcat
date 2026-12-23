@@ -3,7 +3,9 @@
 This project started as [esphome-tailscale](https://github.com/Csontikka/esphome-tailscale) by
 Csontikka. Its upstream is now [microlink](https://github.com/CamM2325/microlink) by Cameron
 Malone (`docs/adr/0005`). Csontikka's ESPHome component under `components/tailscale` stays here as
-this project's own code, under its MIT licence and credit, and is no longer tracked. Everything
+this project's own code, under its MIT licence and credit. Both projects are watched for new
+commits, and each commit is evaluated before anything is brought in (see
+[Watching for changes](#watching-for-changes)). Everything
 that comes from either keeps its licence.
 
 The bundled libraries live in `microlink/`. That directory is
@@ -25,6 +27,13 @@ Tailcat server mode follows Tailcat v0.8.0 by Tailscale Inc (BSD 3-Clause,
 "Tailscale" is a trademark of Tailscale Inc., and "WireGuard" of Jason A. Donenfeld. Neither
 project is affiliated with or endorses this code.
 
+## Watching for changes
+
+`.github/workflows/check-microlink-update.yml` looks at both projects every Monday and lists any new
+commits in an issue. It changes no code. Evaluate each commit, note in the issue whether to take it,
+and bring the chosen ones in on a branch. Then move that project in `.github/upstream-evaluated.json`
+to the last commit evaluated.
+
 ## What this project adds
 
 Tailcat code lives in files of its own (`microlink/components/microlink/src/ml_tailcat*.c`,
@@ -41,16 +50,16 @@ The hooks in upstream files, by file:
 | File | Hook |
 | --- | --- |
 | `components/tailscale/*` | The `tailcat:` block, the Tailcat entities, passing the config to microlink, and the `debug_log` switch sending `vpn_diag` lines to the ESPHome logger. |
-| `microlink/.../CMakeLists.txt` | The Tailcat sources, `ml_diag.c` and `esp_http_client`. |
+| `microlink/.../CMakeLists.txt` | The Tailcat sources, `ml_diag.c`, `ml_key_renew.c` and `esp_http_client`. |
 | `include/microlink.h` | Tailcat config fields and calls; `ipn_version`, `preferred_derp_region`, `derp_tls_no_verify`, the netcheck override, `ctrl_port` and the Noise key fetch; key expiry and out-of-memory getters. |
 | `include/microlink_internal.h` | Peer kind, `ml_relay_t`, the relay tag on received packets, `ml->tc`, netcheck and out-of-memory state, prototypes, the per-relay diagnostics counters. |
-| `src/microlink.c` | Tailcat init, start, stop and deinit, rebind, `microlink_send` matching tailnet peers, the component's getters. |
-| `src/ml_coord.c` | `ml_derp_region_from_json`, Tailcat alone instead of the coord loop, `IPNVersion`, the netcheck override after a PING, the out-of-memory count, the Headscale port and `/key` fetch, bounded JSON nesting, the register request wiped, a lost filter update resetting the filter. |
+| `src/microlink.c` | Tailcat init, start, stop and deinit, rebind, `microlink_send` matching tailnet peers, the component's getters, empty peer slots reported as not found, the node public key derived at load. |
+| `src/ml_coord.c` | `ml_derp_region_from_json`, Tailcat alone instead of the coord loop, `IPNVersion`, the netcheck override after a PING, the out-of-memory count, the Headscale port and `/key` fetch, bounded JSON nesting, the register request wiped, a lost filter update resetting the filter, an expired node key replaced (`ml_key_renew.c`), the key expiry date cleared when expiry is turned off and read from long-poll updates too, a registration when that date has passed. |
 | `src/ml_derp.c` | Parameterised by `ml_relay_t` (one I/O task per relay), certificate checks per relay, oversized relayed packets dropped, diagnostics lines, the quiet-link check and the 5 s write wait. |
-| `src/ml_wg_mgr.c` | Peer kinds, the meow handler, Tailcat identity and keys per peer, slot reservation, IPv6 on the netif, diagnostics lines. |
-| `src/nacl_box.c` | The shared-key cache holds entries for both identities. |
+| `src/ml_wg_mgr.c` | Peer kinds, the meow handler, Tailcat identity and keys per peer, slot reservation, IPv6 on the netif, diagnostics lines, the probe table in PSRAM, WireGuard started for Tailcat after 20 s without the tailnet, the tailnet address set when it arrives or changes, no path probes to cached peers before the map. |
+| `src/nacl_box.c` | The shared-key cache holds entries for both identities, grows with `max_peers` and is in PSRAM. |
 | `src/ml_net_io.c` | Diagnostics lines for direct disco and handshake packets. |
-| `components/wireguard_lwip/*` | A second local identity, IPv6-only peers, second-identity peers kept to the device itself, and handshake diagnostics. |
+| `components/wireguard_lwip/*` | A second local identity, IPv6-only peers, second-identity peers kept to the device itself, handshake diagnostics, and handshake timestamps starting above the ones older firmware saved. |
 
 `include/ml_diag.h` and `src/ml_diag.c` are this project's own: the diagnostics log that the hooks
 above write to. The quiet-link check and the 5 s write wait in `src/ml_derp.c` fix upstream

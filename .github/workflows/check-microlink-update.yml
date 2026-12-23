@@ -1,5 +1,9 @@
 name: Check upstream updates
 
+# Tells us when a project this code comes from has new commits, and lists them in an issue. It
+# changes no code: each commit is evaluated first, and only what we choose is brought in, on a
+# branch. .github/upstream-evaluated.json holds the last commit evaluated in each project; move it
+# forward once every commit up to it has been taken or turned down. See docs/upstream.md.
 on:
   schedule:
     - cron: '0 8 * * 1'  # Every Monday at 8:00 UTC
@@ -7,53 +11,78 @@ on:
 
 permissions:
   contents: read
-  issues: write  # the notification issue below
+  issues: write  # the notification issues below
 
 jobs:
   check-upstream:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Check for upstream changes
-        id: check
-        run: |
-          # esphome-tailcat's microlink, and the rest, come from Csontikka/esphome-tailscale, whose
-          # history this repository shares. Only upstream commits not yet merged here count.
-          git clone -q --filter=blob:none "https://github.com/${{ github.repository }}.git" fork
-          cd fork
-          git remote add upstream https://github.com/Csontikka/esphome-tailscale.git
-          git fetch -q upstream main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-          UPSTREAM_SHA=$(git rev-parse upstream/main)
-          FORK_SHA=$(git rev-parse HEAD)
-          echo "upstream=$UPSTREAM_SHA" >> $GITHUB_OUTPUT
-          echo "fork=$FORK_SHA" >> $GITHUB_OUTPUT
-
-          if git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
-            echo "changed=false" >> $GITHUB_OUTPUT
-            echo "Upstream main is merged here."
-          else
-            echo "changed=true" >> $GITHUB_OUTPUT
-            echo "Upstream has new commits:"
-            git log --oneline HEAD..upstream/main | head -20
-          fi
-
-      - name: Create issue if upstream changed
-        if: steps.check.outputs.changed == 'true'
+      - name: List new upstream commits in an issue
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
-            const issues = await github.rest.issues.listForRepo({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              state: 'open',
-              labels: 'upstream-update'
+            const evaluated = JSON.parse(require('fs').readFileSync('.github/upstream-evaluated.json', 'utf8'));
+            const label = 'upstream-update';
+            const open = await github.paginate(github.rest.issues.listForRepo, {
+              ...context.repo, state: 'open', labels: label, per_page: 100
             });
-            if (issues.data.length === 0) {
-              await github.rest.issues.create({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                title: 'esphome-tailscale upstream has new commits',
-                body: `[Csontikka/esphome-tailscale](https://github.com/Csontikka/esphome-tailscale) has commits not yet merged here.\n\nUpstream: \`${{ steps.check.outputs.upstream }}\`\nThis repository: \`${{ steps.check.outputs.fork }}\`\n\nMerge upstream main on a branch, run tools/check_hooks.py and the host tests, then build and flash.`,
-                labels: ['upstream-update']
+            const check = async (project, sha) => {
+              const [owner, repo] = project.split('/');
+              const { data } = await github.rest.repos.compareCommitsWithBasehead({
+                owner, repo, basehead: `${sha}...HEAD`, per_page: 100
               });
+              // Their history was rewritten: the commit we evaluated is no longer on their branch.
+              const rewritten = data.behind_by > 0;
+              const title = `${project} has new commits to evaluate`;
+              const issue = open.find(i => i.title === title && !i.pull_request);
+              if (data.ahead_by === 0 && !rewritten) {
+                core.info(`${project}: nothing new since ${sha.slice(0, 7)}`);
+                return;
+              }
+              // Commit titles are someone else's text: in a code span, so no mention or link works.
+              const lines = data.commits.map(c =>
+                `- [ ] \`${c.sha.slice(0, 7)}\` \`${c.commit.message.split(/[\r\n]/)[0].replace(/`/g, "'").slice(0, 150)}\``);
+              const { data: head } = await github.rest.repos.getCommit({ owner, repo, ref: 'HEAD' });
+              const count = `New commits since \`${sha.slice(0, 7)}\`, the last one evaluated: ${data.ahead_by}. ` +
+                `Newest: \`${head.sha.slice(0, 7)}\``;
+              const more = data.ahead_by - data.commits.length;
+              const body = [
+                `${count} (${project}, [compare](${data.html_url})).`,
+                ...(rewritten ? ['', `**${project} rewrote its history.** The last commit evaluated is no longer on ` +
+                  'its branch, so commits already evaluated can be listed again.'] : []),
+                '',
+                ...lines,
+                ...(more > 0 ? [`- and ${more} more, see the comparison`] : []),
+                '',
+                'Nothing has been brought in. Evaluate each commit and note here whether to take it. Then move ' +
+                  `\`${project}\` in \`.github/upstream-evaluated.json\` to the last commit evaluated.`
+              ].join('\n');
+              if (!issue) {
+                await github.rest.issues.create({ ...context.repo, title, body, labels: [label] });
+                return;
+              }
+              // Comment only when something changed since last time, which keeps the ticks and notes already
+              // there. Only our own text counts: anyone can comment on a public issue.
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                ...context.repo, issue_number: issue.number, per_page: 100
+              });
+              const ours = [issue, ...comments].filter(c => c.user && c.user.login === 'github-actions[bot]');
+              if (!ours.some(c => (c.body || '').includes(`${count} (`))) {
+                await github.rest.issues.createComment({ ...context.repo, issue_number: issue.number, body });
+              }
+            };
+            // One project that can't be compared (its evaluated commit is gone) must not hide the others.
+            const failed = [];
+            for (const [project, sha] of Object.entries(evaluated)) {
+              try {
+                await check(project, sha);
+              } catch (e) {
+                failed.push(`${project} since ${sha.slice(0, 7)}: ${e.message}`);
+              }
             }
+            if (failed.length) core.setFailed(`Could not check: ${failed.join('; ')}`);

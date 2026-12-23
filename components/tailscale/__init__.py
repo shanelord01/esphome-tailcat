@@ -13,7 +13,7 @@ from esphome.components.esp32 import (
 )
 from esphome.components import binary_sensor, text_sensor, sensor
 
-CODEOWNERS = ["@esphome-tailscale"]
+CODEOWNERS = ["@shanelord01"]
 DEPENDENCIES = ["esp32"]
 AUTO_LOAD = ["binary_sensor", "text_sensor", "sensor", "button", "switch", "text"]
 

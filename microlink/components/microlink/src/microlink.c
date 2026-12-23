@@ -42,6 +42,7 @@ static const char *TAG = "microlink";
 /* X25519 from x25519.h */
 #include "x25519.h"
 #include "ml_tailcat.h"   /* esphome-tailcat: its relay, in start, stop and release */
+#include "ml_key_renew.h"   /* esphome-tailcat */
 
 /* ============================================================================
  * Key Management (loaded once at init, read-only after)
@@ -87,7 +88,9 @@ static esp_err_t load_or_generate_keys(microlink_t *ml) {
         ESP_LOGI(TAG, "Generated new WireGuard key");
     } else {
         key_len = 32;
-        nvs_get_blob(nvs, NVS_KEY_WG_PUB, ml->wg_public_key, &key_len);
+        /* esphome-tailcat: derived, as a power cut while a key is replaced can leave the saved
+         * public key behind the private one. */
+        x25519_base(ml->wg_public_key, ml->wg_private_key, 1);
     }
 
     /* DISCO key */
@@ -349,6 +352,7 @@ static void ml_release(microlink_t *ml) {
     /* Clear keys from memory */
     memset(ml->machine_private_key, 0, 32);
     memset(ml->wg_private_key, 0, 32);
+    ml_key_renew_drop(ml);   /* esphome-tailcat */
     memset(ml->disco_private_key, 0, 32);
 
     free(ml);
@@ -1043,8 +1047,7 @@ int64_t microlink_get_key_expiry(const microlink_t *ml) {   /* esphome-tailcat *
 }
 
 bool microlink_restart_requested(const microlink_t *ml) {   /* esphome-tailcat */
-    (void)ml;
-    return false;
+    return ml && ml->key_renew.restart;
 }
 
 uint8_t microlink_get_ctrl_nomem_streak(const microlink_t *ml) {   /* esphome-tailcat */
@@ -1072,6 +1075,7 @@ esp_err_t microlink_get_peer_info(const microlink_t *ml, int index, microlink_pe
         return ESP_ERR_INVALID_ARG;
     }
     const ml_peer_t *p = &ml->peers[index];
+    if (!p->active) return ESP_ERR_NOT_FOUND;   /* esphome-tailcat: a slot a removed peer left */
     info->vpn_ip = p->vpn_ip;
     strncpy(info->hostname, p->hostname, sizeof(info->hostname) - 1);
     memcpy(info->public_key, p->public_key, 32);

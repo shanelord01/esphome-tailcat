@@ -22,6 +22,7 @@
  */
 
 #include "microlink_internal.h"
+#include "ml_key_renew.h"   /* esphome-tailcat */
 #include "ml_filter.h"
 #include "x25519.h"
 #include "esp_log.h"
@@ -37,6 +38,7 @@
 #include "esp_http_client.h"   /* esphome-tailcat: control plane Noise key */
 #include "esp_crt_bundle.h"
 #include <string.h>
+#include <time.h>   /* esphome-tailcat */
 #include <errno.h>
 
 static const char *TAG = "ml_coord";
@@ -1227,6 +1229,7 @@ static void add_hostinfo(microlink_t *ml, cJSON *root) {
 
 static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     int64_t t_reg_start = esp_timer_get_time();
+    if (!ml_key_renew_before_register(ml)) return -1;   /* esphome-tailcat */
 
     /* Build RegisterRequest JSON */
     cJSON *root = cJSON_CreateObject();
@@ -1237,9 +1240,14 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     /* NodeKey: "nodekey:" + hex(wg_public_key) */
     char key_hex[65];
     char key_str[80];
-    bytes_to_hex(ml->wg_public_key, 32, key_hex);
+    bytes_to_hex(ml_key_renew_pub(ml), 32, key_hex);   /* esphome-tailcat: the new key while replacing one */
     snprintf(key_str, sizeof(key_str), "nodekey:%s", key_hex);
     cJSON_AddStringToObject(root, "NodeKey", key_str);
+    if (ml->key_renew.active) {   /* esphome-tailcat: as direct.go does, names the node being renewed */
+        bytes_to_hex(ml->wg_public_key, 32, key_hex);
+        snprintf(key_str, sizeof(key_str), "nodekey:%s", key_hex);
+        cJSON_AddStringToObject(root, "OldNodeKey", key_str);
+    }
 
     /* Interactive login in progress: ask the server to answer once the
      * user has finished (it holds the request until then). Otherwise send
@@ -1268,7 +1276,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         challenge_pub_copy[31] &= 0x7F;  /* Clear high bit per RFC 7748 */
 
         uint8_t challenge_response[32];
-        x25519(challenge_response, ml->wg_private_key, challenge_pub_copy, 1);
+        x25519(challenge_response, ml_key_renew_priv(ml), challenge_pub_copy, 1);   /* esphome-tailcat */
 
         /* Encode as "chalresp:hex..." */
         char chalresp_hex[65];
@@ -1403,6 +1411,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
                 if (f_flags & 0x01) got_end_stream = true;
             }
             if (f_type == 0x01 && (f_flags & 0x01)) got_end_stream = true;
+            if (f_type == 0x01) ml_key_renew_headers(ml, h2_resp + fpos, f_len, f_flags);   /* esphome-tailcat */
         }
 
         fpos += f_len;
@@ -1427,6 +1436,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
             return ML_REG_PENDING;
         }
         ESP_LOGW(TAG, "No DATA frame in RegisterResponse");
+        if (ml->key_renew.active) return ml_key_renew_unclear(ml) ? ML_REG_AUTH_FAILED : -1;   /* esphome-tailcat */
         /* Not fatal - server may just return headers-only 200 */
         return 0;
     }
@@ -1463,6 +1473,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     } else if (json_offset < 0) {
         ESP_LOGW(TAG, "No '{' found in RegisterResponse data");
         free(resp_buf);
+        if (ml->key_renew.active) return ml_key_renew_unclear(ml) ? ML_REG_AUTH_FAILED : -1;   /* esphome-tailcat */
         return 0;
     }
 
@@ -1476,6 +1487,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         ESP_LOGW(TAG, "First 100 chars: %.100s", parse_start);
         parse_start[parse_len] = saved;
         free(resp_buf);
+        if (ml->key_renew.active) return ml_key_renew_unclear(ml) ? ML_REG_AUTH_FAILED : -1;   /* esphome-tailcat */
         return 0;  /* Not fatal - we'll get peers in MapResponse */
     }
     parse_start[parse_len] = saved;
@@ -1492,7 +1504,14 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         ESP_LOGE(TAG, "Registration rejected by control plane: %s", reg_err->valuestring);
         cJSON_Delete(resp_json);
         set_auth_url(ml, NULL);   /* e.g. an expired login: start over */
+        ml_key_renew_refused(ml);   /* esphome-tailcat */
         return ML_REG_AUTH_FAILED;
+    }
+    /* esphome-tailcat: the node key has to be replaced */
+    if (cJSON_IsTrue(cJSON_GetObjectItem(resp_json, "NodeKeyExpired"))) {
+        cJSON_Delete(resp_json);
+        set_auth_url(ml, NULL);
+        return ml_key_renew_expired(ml) ? -1 : ML_REG_AUTH_FAILED;
     }
     cJSON *authorized = cJSON_GetObjectItem(resp_json, "MachineAuthorized");
     bool is_authorized = authorized && cJSON_IsTrue(authorized);
@@ -1522,12 +1541,18 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
             ESP_LOGI(TAG, "Login not completed yet");
             return ML_REG_PENDING;
         }
+        ml_key_renew_answer(ml, false, true);   /* esphome-tailcat: may only be waiting for approval */
         ESP_LOGE(TAG, "Registration not authorized by control plane");
         return ML_REG_AUTH_FAILED;
     }
     if (followup) {
         ESP_LOGI(TAG, "Interactive login complete");
         set_auth_url(ml, NULL);
+    }
+    if (ml->key_renew.active) {   /* esphome-tailcat: the instance is restarted with the new key */
+        bool refused = ml_key_renew_answer(ml, is_authorized, false);
+        cJSON_Delete(resp_json);
+        return refused ? ML_REG_AUTH_FAILED : -1;
     }
 
     /* Extract our VPN IP from Node.Addresses */
@@ -1989,6 +2014,8 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
     return count;
 }
 
+static void parse_key_expiry(microlink_t *ml, const cJSON *node);   /* esphome-tailcat */
+
 /* Ingest the self-node info (VPN IP / HomeDERP / KeyExpiry / Expired) from
  * a MapResponse. Shared parser called from both paths — the Stream=false
  * one-shot fetch and the streaming_map_fetch initial netmap (extracted from
@@ -2050,8 +2077,14 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
         bytes_to_hex(ml->wg_public_key, 32, our_hex);
         ESP_LOGI(TAG, "Our WG pubkey (local):  nodekey:%.32s...", our_hex);
     }
+    parse_key_expiry(ml, node);
+}
 
+/* esphome-tailcat: split from the function above, so that long-poll updates are read too. A map
+ * carries the whole self node or none. */
+static void parse_key_expiry(microlink_t *ml, const cJSON *node) {
     /* Parse KeyExpiry (ISO 8601: "YYYY-MM-DDTHH:MM:SSZ") */
+    int64_t expiry_epoch = 0;   /* esphome-tailcat: absent or year 1 means the key does not expire */
     cJSON *key_expiry = cJSON_GetObjectItem(node, "KeyExpiry");
     if (key_expiry && key_expiry->valuestring) {
         int yr, mo, dy, hr, mn, sc;
@@ -2071,12 +2104,13 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
                 if (m == 2 && (yr % 4 == 0 && (yr % 100 != 0 || yr % 400 == 0))) days++;
             }
             days += dy - 1;
-            ml->key_expiry_epoch = days * 86400 + hr * 3600 + mn * 60 + sc;
+            expiry_epoch = days * 86400 + hr * 3600 + mn * 60 + sc;
             char epoch_str[21];
             ESP_LOGI(TAG, "Key expiry: %s (epoch: %s)", key_expiry->valuestring,
-                     i64_to_str(epoch_str, ml->key_expiry_epoch));
+                     i64_to_str(epoch_str, expiry_epoch));
         }
     }
+    ml->key_expiry_epoch = expiry_epoch;   /* esphome-tailcat: also when expiry was turned off */
 
     /* Check Expired flag */
     cJSON *expired = cJSON_GetObjectItem(node, "Expired");
@@ -2085,6 +2119,11 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
         ESP_LOGW(TAG, "Node key is EXPIRED — re-registration needed");
     } else {
         ml->key_expired = false;
+        /* esphome-tailcat: only when the map is about the current key */
+        const char *key = cJSON_GetStringValue(cJSON_GetObjectItem(node, "Key"));
+        char hex[65];
+        bytes_to_hex(ml->wg_public_key, 32, hex);
+        if (key && strncmp(key, "nodekey:", 8) == 0 && strcmp(key + 8, hex) == 0) ml_key_renew_settled(ml);
     }
 }
 
@@ -2688,6 +2727,7 @@ static int lp_handle_message(microlink_t *ml, const char *json, size_t len) {
                 }
             }
         }
+        parse_key_expiry(ml, node);   /* esphome-tailcat */
     }
 
     parse_peers_from_map_response(ml, update_json);
@@ -3623,10 +3663,12 @@ void ml_coord_task(void *arg) {
                             state = COORD_RECONNECTING;
                             break;
                         }
-                        /* Warn 1 hour before expiry (rough uptime-based check) */
-                        /* Note: key_expiry_epoch is absolute Unix time, we compare with
-                         * approximate boot-relative time. For accurate check we'd need
-                         * SNTP, but this catches the Expired flag from the server. */
+                        /* esphome-tailcat: the server sends the date, not always the flag */
+                        if (ml_key_renew_due(ml, (int64_t)time(NULL), now)) {
+                            ESP_LOGW(TAG, "The node key's expiry date has passed, registering again");
+                            state = COORD_RECONNECTING;
+                            break;
+                        }
                     }
                 }
 
@@ -3692,6 +3734,7 @@ void ml_coord_task(void *arg) {
             {
                 uint32_t backoff_ms = 1000 << (reconnect_attempts > 4 ? 4 : reconnect_attempts);
                 if (backoff_ms > ML_CTRL_BACKOFF_MAX_MS) backoff_ms = ML_CTRL_BACKOFF_MAX_MS;
+                backoff_ms = ml_key_renew_backoff(ml, backoff_ms);   /* esphome-tailcat */
 
                 ESP_LOGI(TAG, "Reconnecting in %lu ms (attempt %d)",
                          (unsigned long)backoff_ms, reconnect_attempts + 1);

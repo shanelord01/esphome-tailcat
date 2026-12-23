@@ -25,6 +25,29 @@ namespace esphome {
 namespace tailscale {
 
 static const char *const TAG = "tailscale";
+
+// esphome-tailcat: shown while the control plane refuses the registration
+static const char *const AUTH_REFUSED_HINT =
+    "Tailscale refused this device: enter a new auth key, or approve it in the admin console";
+static const char *const NOT_AUTH_KEY_HINT =
+    "This key is not a Tailscale auth key: enter one that starts with tskey-auth-";
+
+// esphome-tailcat: what a key is, by its prefix (https://tailscale.com/docs/reference/key-prefixes).
+// Logs show this and never a part of the key, which can be anything the user pasted.
+static const char *auth_key_kind(const std::string &key) {
+  static const char *const KINDS[] = {"tskey-auth", "tskey-api", "tskey-client", "tskey-scim", "tskey-webhook",
+                                      "hskey-auth"};
+  for (const char *kind : KINDS) {
+    if (key.compare(0, strlen(kind), kind) == 0) return kind;
+  }
+  return key.compare(0, 6, "tskey-") == 0 ? "tskey" : "unknown";
+}
+// esphome-tailcat: false for a key Tailscale never accepts from a device. "tskey-" alone is the
+// format before key types. Other control servers have their own formats.
+static bool may_be_auth_key(const std::string &key, bool own_server) {
+  const std::string kind = auth_key_kind(key);
+  return kind == "tskey-auth" || kind == "tskey" || kind == "hskey-auth" || (own_server && kind == "unknown");
+}
 static std::atomic<bool> s_vpn_stopping{false};
 static std::atomic<microlink_t *> s_active_ml{nullptr};
 static std::atomic<bool> s_stop_in_progress{false};
@@ -163,13 +186,8 @@ void TailscaleComponent::setup() {
           this->runtime_auth_key_ = buf;
           this->auth_key_overridden_ = true;
           nvs_get_i64(nvs, "auth_ts", &this->runtime_auth_key_ts_);
-          char masked[20];
-          if (len <= 13) {
-            snprintf(masked, sizeof(masked), "(len=%u)", (unsigned)(len - 1));
-          } else {
-            snprintf(masked, sizeof(masked), "%.12s...", buf);
-          }
-          ESP_LOGI(TAG, "Runtime auth key loaded from NVS: %s", masked);
+          ESP_LOGI(TAG, "Runtime auth key loaded from NVS: %s, %u characters",  // esphome-tailcat
+                   auth_key_kind(this->runtime_auth_key_), (unsigned)(len - 1));
         }
         delete[] buf;
       }
@@ -212,6 +230,7 @@ void TailscaleComponent::detach_and_stop_instance_() {
   // now off: without this a "connected" from the old instance would be
   // reported until a new instance says otherwise - forever, if none starts.
   this->current_state_ = ML_STATE_IDLE;
+  this->auth_refused_ = false;
   this->connected_since_ms_ = 0;
   this->state_changed_ = true;
   if (!this->spawn_stop_task_()) {
@@ -307,19 +326,8 @@ void TailscaleComponent::start_microlink_() {
     config.tailcat_derp_port = this->tailcat_port_;
   }
 
-  // Mask the auth key: show only the prefix so "tskey-auth-..." vs "tskey-client-..."
-  // is still distinguishable in logs without leaking the secret portion.
-  char masked_key[20] = "NULL";
-  if (config.auth_key) {
-    size_t klen = strlen(config.auth_key);
-    if (klen <= 12) {
-      snprintf(masked_key, sizeof(masked_key), "(len=%u)", (unsigned)klen);
-    } else {
-      snprintf(masked_key, sizeof(masked_key), "%.12s...", config.auth_key);
-    }
-  }
   ESP_LOGI(TAG, "Calling microlink_init with auth_key=%s device=%s ctrl_host=%s",
-    masked_key,
+    config.auth_key ? auth_key_kind(config.auth_key) : "NULL",  // esphome-tailcat
     config.device_name ? config.device_name : "NULL",
     config.ctrl_host ? config.ctrl_host : "(tailscale)");
   this->ml_ = microlink_init(&config);
@@ -400,8 +408,9 @@ void TailscaleComponent::loop() {
     this->state_changed_ = true;
   }
 
-  // Registration failure detection: if microlink is running but never connected after 60s
-  if (this->ml_ != nullptr && !this->is_connected() && this->connection_count_ == 0 &&
+  // Registration failure detection: if microlink is running but never connected after 60s.
+  // Not without an auth key: microlink then runs for Tailcat only.
+  if (this->ml_ != nullptr && this->has_auth_key() && !this->is_connected() && this->connection_count_ == 0 &&
       this->microlink_start_ms_ > 0 && (millis() - this->microlink_start_ms_ > 60000)) {
     if (!this->registration_failed_logged_) {
       this->registration_failed_logged_ = true;
@@ -415,9 +424,10 @@ void TailscaleComponent::loop() {
     }
 #ifdef USE_TEXT_SENSOR
     if (this->setup_status_sensor_ != nullptr) {
-      std::string hint = this->auth_key_overridden_
-          ? "Connection failed — check VPN Auth Key Override or submit empty to revert"
-          : "Connection failed — check auth_key in secrets.yaml";
+      std::string hint = this->auth_refused_ ? this->auth_refused_hint_()
+          : this->auth_key_overridden_
+          ? "Connection failed: check the saved auth key, or save an empty one to go back to the YAML key"
+          : "Connection failed: check auth_key in secrets.yaml";
       if (this->setup_status_sensor_->state != hint) {
         this->setup_status_sensor_->publish_state(hint);
       }
@@ -512,6 +522,7 @@ void TailscaleComponent::loop() {
   // a heap that is in full use. Without PSRAM the receive buffer may no longer
   // fit, and it never will by retrying. Restart the whole stack instead: that
   // fetches the map first, the way boot does.
+  if (this->reconnect_phase_ == RECONNECT_IDLE) this->reconnect_nomem_ = false;  // esphome-tailcat
   if ((this->reconnect_phase_ == RECONNECT_IDLE || this->reconnect_phase_ == RECONNECT_REBIND) &&
       this->ml_ != nullptr) {
     bool restart = false;
@@ -526,6 +537,7 @@ void TailscaleComponent::loop() {
       restart = true;
     }
     if (restart) {
+      this->reconnect_nomem_ = true;  // esphome-tailcat
       this->detach_and_stop_instance_();
       this->reconnect_phase_ = RECONNECT_FULL;
       this->reconnect_start_ms_ = millis();
@@ -554,6 +566,9 @@ void TailscaleComponent::loop() {
         if (this->connection_count_ != this->reconnect_base_count_) {
           ESP_LOGI(TAG, "Reconnect: rebind succeeded");
           this->reconnect_phase_ = RECONNECT_IDLE;
+        } else if (elapsed > RECONNECT_REBIND_TIMEOUT_MS && this->auth_refused_) {
+          ESP_LOGW(TAG, "Reconnect: the control plane refuses the auth key, a restart would not help");
+          this->reconnect_phase_ = RECONNECT_IDLE;
         } else if (elapsed > RECONNECT_REBIND_TIMEOUT_MS) {
           ESP_LOGW(TAG, "Reconnect: rebind did not reconnect in %us, trying full restart...",
                    (unsigned) (RECONNECT_REBIND_TIMEOUT_MS / 1000));
@@ -566,6 +581,14 @@ void TailscaleComponent::loop() {
       case RECONNECT_FULL:
         if (this->is_connected()) {
           ESP_LOGI(TAG, "Reconnect: full restart succeeded");
+          this->reconnect_phase_ = RECONNECT_IDLE;
+        } else if (this->auth_refused_) {
+          ESP_LOGW(TAG, "Reconnect: the control plane refuses the auth key, a reboot would not help");
+          this->reconnect_phase_ = RECONNECT_IDLE;
+        } else if (elapsed > this->full_restart_timeout_ms_() && !this->reconnect_nomem_ &&
+                   microlink_tailcat_connected(this->ml_)) {
+          // esphome-tailcat: its relay is up, so the network works and paired phones may be connected.
+          ESP_LOGW(TAG, "Reconnect: no answer from the control plane yet, not rebooting while Tailcat is up");
           this->reconnect_phase_ = RECONNECT_IDLE;
         } else if (elapsed > this->full_restart_timeout_ms_()) {
           ESP_LOGE(TAG, "Reconnect: full restart failed after %us, rebooting device...",
@@ -665,6 +688,7 @@ void TailscaleComponent::state_callback(microlink_t *ml, microlink_state_t state
 
   if (state == ML_STATE_CONNECTED) {
     self->connection_count_++;
+    self->auth_refused_ = false;
     self->connected_since_ms_ = millis();
     self->registration_failed_logged_ = false;
     uint32_t ip = microlink_get_vpn_ip(ml);
@@ -677,6 +701,7 @@ void TailscaleComponent::state_callback(microlink_t *ml, microlink_state_t state
     if (ip != 0)
       self->check_ip_config_(ip_str);
   } else if (state != ML_STATE_CONNECTED) {
+    if (state == ML_STATE_AUTH_FAILED) self->auth_refused_ = true;
     self->connected_since_ms_ = 0;
     self->tailnet_name_.clear();
   }
@@ -774,12 +799,15 @@ void TailscaleComponent::publish_state_() {
     unknown_text(this->peer_status_sensor_);
     if (this->setup_status_sensor_ != nullptr) {
       std::string hint;
-      switch (this->current_state_) {
+      // The state alternates between AUTH_FAILED and RECONNECTING while the key is refused.
+      if (this->auth_refused_ && this->ml_ != nullptr) {
+        hint = this->auth_refused_hint_();
+      } else switch (this->current_state_) {
         case ML_STATE_REGISTERING:
-          hint = "Registering... check auth_key if this persists";
+          hint = "Registering... check the auth key if this persists";
           break;
         case ML_STATE_ERROR:
-          hint = "Connection error — check auth_key and network";
+          hint = "Connection error: check the auth key and the network";
           break;
         case ML_STATE_RECONNECTING:
           hint = "Reconnecting...";
@@ -810,19 +838,19 @@ void TailscaleComponent::publish_state_() {
     if (this->key_expiry_warning_sensor_ != nullptr &&
         this->key_expiry_warning_sensor_->has_state() &&
         this->key_expiry_warning_sensor_->state) {
-      hint = "Node key expires at: ";
+      hint = "Connected, but this device's Tailscale key expires at ";
       if (this->key_expiry_sensor_ != nullptr && !this->key_expiry_sensor_->state.empty()) {
         hint += this->key_expiry_sensor_->state;
       } else {
-        hint += "(unknown)";
+        hint += "an unknown time";
       }
-      hint += " — disable in Tailscale Admin Console or VPN will stop. https://github.com/Csontikka/esphome-tailscale#disable-key-expiry";
+      hint += ". Turn off key expiry for it in the Tailscale admin console, or it will disconnect.";
     } else
 #endif
     if (vpn_ip.empty()) {
       hint = "Waiting for VPN...";
     } else {
-      hint = "If ESPHome is offline in Builder, set use_address: \"" + vpn_ip + "\" in wifi/ethernet — https://github.com/Csontikka/esphome-tailscale#wifi-use-address";
+      hint = "Connected, " + vpn_ip;
     }
     if (this->setup_status_sensor_->state != hint) {
       this->setup_status_sensor_->publish_state(hint);
@@ -845,15 +873,15 @@ void TailscaleComponent::publish_state_() {
       // If not found in peer list, construct from hostname + tailnet
       if (this->magicdns_sensor_->state.empty() || this->magicdns_sensor_->state == "unknown") {
         // Try to get tailnet domain from any peer's FQDN
-        if (count > 0) {
+        for (int i = 0; i < count; i++) {
           microlink_peer_info_t info;
-          if (microlink_get_peer_info(this->ml_, 0, &info) == ESP_OK) {
-            std::string fqdn(info.hostname);
-            auto dot = fqdn.find('.');
-            if (dot != std::string::npos) {
-              std::string domain = fqdn.substr(dot);  // .tailXXXXX.ts.net
-              this->magicdns_sensor_->publish_state(this->hostname_ + domain);
-            }
+          if (microlink_get_peer_info(this->ml_, i, &info) != ESP_OK) continue;
+          std::string fqdn(info.hostname);
+          auto dot = fqdn.find('.');
+          if (dot != std::string::npos) {
+            std::string domain = fqdn.substr(dot);  // .tailXXXXX.ts.net
+            this->magicdns_sensor_->publish_state(this->hostname_ + domain);
+            break;
           }
         }
       }
@@ -1003,12 +1031,15 @@ void TailscaleComponent::publish_state_() {
     if (s->state != val) s->publish_state(val);
   };
   if (connected) {
-    int total = this->get_peer_count();
-    int online = 0, direct = 0, derp = 0;
+    // get_peer_count() is the number of slots to look through; a removed peer leaves an empty one.
+    const int slots = this->get_peer_count();
+    int total = 0, online = 0, direct = 0, derp = 0;
     if (this->ml_ != nullptr) {
-      for (int i = 0; i < total; i++) {
+      for (int i = 0; i < slots; i++) {
         microlink_peer_info_t info;
-        if (microlink_get_peer_info(this->ml_, i, &info) == ESP_OK && info.online) {
+        if (microlink_get_peer_info(this->ml_, i, &info) != ESP_OK) continue;
+        total++;
+        if (info.online) {
           online++;
           if (info.direct_path) direct++; else derp++;
         }
@@ -1342,13 +1373,11 @@ void TailscaleComponent::save_runtime_auth_key_(const std::string &key) {
     this->auth_key_overridden_ = true;
     this->runtime_auth_key_ = key;
     this->runtime_auth_key_ts_ = timestamp;
-    char masked[20];
-    if (key.length() <= 12) {
-      snprintf(masked, sizeof(masked), "(len=%u)", (unsigned)key.length());
-    } else {
-      snprintf(masked, sizeof(masked), "%.12s...", key.c_str());
+    ESP_LOGI(TAG, "Runtime auth key saved: %s, %u characters", auth_key_kind(key),  // esphome-tailcat
+             (unsigned)key.length());
+    if (!may_be_auth_key(key, !this->login_server_.empty())) {
+      ESP_LOGW(TAG, "This is not a Tailscale auth key, which starts with tskey-auth-");
     }
-    ESP_LOGI(TAG, "Runtime auth key saved: %s", masked);
   }
 
   nvs_commit(nvs);
@@ -1364,6 +1393,13 @@ void TailscaleComponent::save_runtime_auth_key_(const std::string &key) {
     this->registration_failed_logged_ = false;
     this->detach_and_stop_instance_();
   }
+  this->auth_refused_ = false;
+}
+
+// esphome-tailcat
+const char *TailscaleComponent::auth_refused_hint_() const {
+  const std::string &key = this->auth_key_overridden_ ? this->runtime_auth_key_ : this->auth_key_;
+  return may_be_auth_key(key, !this->login_server_.empty()) ? AUTH_REFUSED_HINT : NOT_AUTH_KEY_HINT;
 }
 
 void TailscaleComponent::publish_auth_key_status_() {
@@ -1378,10 +1414,10 @@ void TailscaleComponent::publish_auth_key_status_() {
     time_t ts = (time_t)this->runtime_auth_key_ts_;
     localtime_r(&ts, &tm_info);
     char buf[64];
-    strftime(buf, sizeof(buf), "Override (%Y-%m-%d %H:%M)", &tm_info);
+    strftime(buf, sizeof(buf), "Added %Y-%m-%d %H:%M", &tm_info);
     status = buf;
   } else {
-    status = "Override";
+    status = "Saved on the device";
   }
 
   if (this->auth_key_status_sensor_->state != status) {

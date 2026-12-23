@@ -8,7 +8,7 @@ Parity with `main` at 237e856 (the old microlink with the PR 4 audit fixes): eve
 
 Accepted differences from `main`:
 
-- An expired node key is renewed in place, without restarting the VPN instance.
+- Superseded: the first version registered an expired node key again. The device now makes a new node key and restarts the VPN instance with it, as `main` did (`src/ml_key_renew.c`).
 - No restart for a stale tailnet map: upstream always fetches the full map on reconnect.
 - Tailnet ACLs use upstream microlink's packet filter (IPv4 and IPv6) in place of ours.
 - A saved auth key is used only when the build has the auth key entity (ADR 0006).

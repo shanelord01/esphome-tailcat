@@ -17,6 +17,7 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 - IP forwarding is off, so tailnet peers can no longer send packets through the device into its LAN.
 - Telemetry is removed. `disable_telemetry` is still accepted and ignored.
 - Fixes from the 20 Dec 2026 audit: forged STUN responses and replayed disco pongs can no longer move endpoints, relay pings no longer write to the TLS session from two tasks, oversized or split relay frames no longer drop the connection or fill memory, one key can no longer serve both the tailnet and Tailcat, relayed replies to Tailcat clients no longer need the tailnet relay, unchanged peers no longer rewrite flash, and malformed control messages can no longer overflow a buffer, hang the device on a date or exhaust its stack.
+- Logs no longer show the first characters of the auth key, only what kind of key it is and its length. A key of the wrong kind, such as an API access token, gets a warning and its own setup status.
 
 ### Added
 
@@ -28,9 +29,17 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 - A relay connection the network has silently dropped is found and replaced: after 75 s with nothing received the device pings the relay, and reconnects if no answer comes within 20 s.
 - A Tailcat client that is restarted a few times can still connect directly. Each start uses a new port, and the device kept the old addresses, so its list of 8 filled after about two starts and later ones stayed on the relay until the device restarted. A client's new address list now replaces its old one, and all of it is read, not only the first 8 entries. Tailnet peers are not affected.
 - The Tailcat relay no longer stays down after an outage longer than its three reconnect tries. The device keeps asking it to connect again, 5 s after the last try and then backing off to every 60 s.
+- An expired node key is replaced. The device makes a new one, registers it with the auth key and keeps its name and address. Before, it registered the expired key again and stayed off the tailnet. It also notices when the key expires while it is connected.
+- When Tailscale refuses the auth key, the setup status says so and asks for a new one, and Reconnect no longer restarts the device. If the refused key was for replacing an expired node key, the device tries again every 5 minutes instead of every 16 seconds.
+- With Tailcat on, paired clients can connect after a restart while the tailnet can't be reached or refuses the device. WireGuard starts for them after 20 seconds without the tailnet. Reconnect no longer ends in a reboot while Tailcat's relay is up, unless the VPN restarted for lack of memory. A device that advertises routes still waits for the tailnet.
+- Handshakes no longer fail after an update from older firmware that saved a later handshake clock.
+- The peer count leaves out removed peers, and the key expiry sensor clears when expiry is turned off.
 
 ### Changed
 
+- The setup status reads `Connected, <address>` once the device is on the tailnet, instead of a `use_address` tip and a link. The tip is still in the log. The key expiry warning and the failed connection messages are plainer too.
+- The auth key status reads `Added <date and time>` for a key entered at run time, instead of `Override (<date and time>)`.
+- The path probe table and the shared-key cache are in PSRAM where there is some, so a higher `max_peers` takes less internal RAM.
 - The examples set an API encryption key, an OTA password and a web server login. Add `api_encryption_key`, `ota_password` and `web_password` to `secrets.yaml`.
 
 ## [0.5.38] — 2026-12-06
@@ -1147,4 +1156,4 @@ verified. Treat them as the honest answer to "can I rely on this for X?"
 ---
 
 <!-- Link references for the Keep a Changelog tooling -->
-[Unreleased]: https://github.com/Csontikka/esphome-tailscale/commits/main
+[Unreleased]: https://github.com/shanelord01/esphome-tailcat/commits/main

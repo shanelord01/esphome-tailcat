@@ -76,6 +76,10 @@ class TailscaleComponent : public Component {
   void apply_debug_log(bool enabled);
   void apply_runtime_auth_key(const std::string &key);
   bool is_auth_key_overridden() const { return this->auth_key_overridden_; }
+  // True when there is a key to register with (YAML or one saved on the device).
+  bool has_auth_key() const {
+    return !(this->auth_key_overridden_ ? this->runtime_auth_key_ : this->auth_key_).empty();
+  }
 #ifdef USE_TEXT
   void set_auth_key_text(text::Text *t) { this->auth_key_text_ = t; }
 #endif
@@ -185,6 +189,7 @@ class TailscaleComponent : public Component {
   void save_runtime_auth_key_(const std::string &key);
   void try_save_auth_key_();
   void publish_auth_key_status_();
+  const char *auth_refused_hint_() const;  // esphome-tailcat
 
   // Config
   std::string auth_key_;
@@ -236,6 +241,9 @@ class TailscaleComponent : public Component {
   uint32_t start_failed_ms_{0};
   uint32_t start_retry_wait_ms_{0};
   bool registration_failed_logged_{false};
+  // esphome-tailcat: the control plane refused the registration (a used-up auth key, or a device
+  // that waits for approval). Until the next connection or a new auth key.
+  std::atomic<bool> auth_refused_{false};
   bool initial_publish_done_{false};
   std::atomic<bool> vpn_stopping_{false};
 
@@ -247,6 +255,7 @@ class TailscaleComponent : public Component {
   // connection_count_ when the rebind was requested: the rebind has succeeded
   // once the control connection came up again, i.e. the count moved on.
   uint32_t reconnect_base_count_{0};
+  bool reconnect_nomem_{false};  // esphome-tailcat: this reconnect frees memory, so it may reboot
 
   // Switch rollback state (60s dead man's switch)
   bool enable_rollback_pending_{false};

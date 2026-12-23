@@ -176,7 +176,8 @@ traversal: disco pings, CallMeMaybe, and a move to a direct UDP path when one wo
 
 Beside a tailnet, Tailcat keeps its own keys and its own relay connection, and the WireGuard
 interface answers each handshake with the identity it was made for. Tailcat keeps working when
-the tailnet does not (no route to the control server, an expired auth key).
+the tailnet does not (no route to the control server, an expired auth key). After a start it waits
+up to 20 seconds for the tailnet first.
 
 The relay region comes from `https://tailcat.dev/derpmap.json`. The device checks the map at
 start and every 6 hours. If its region leaves the map it moves to the nearest other one, and the

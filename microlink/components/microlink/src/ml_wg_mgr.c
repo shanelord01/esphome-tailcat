@@ -77,6 +77,12 @@ static inline bool is_lan_ip(uint32_t ip) {
  * work (WG timers every 400 ms, DISCO heartbeats, request pacing). */
 #define ML_WG_IDLE_TICK_MS 100
 
+/* esphome-tailcat: how long the tailnet may take to register before WireGuard starts without it,
+ * for Tailcat. */
+#ifndef ML_TC_TAILNET_WAIT_MS
+#define ML_TC_TAILNET_WAIT_MS 20000
+#endif
+
 /* Pending DISCO probe tracking */
 typedef struct {
     uint8_t txid[DISCO_TXID_LEN];
@@ -93,8 +99,16 @@ typedef struct {
  * via DERP, and an unanswered probe holds its slot for
  * ML_DISCO_PING_TIMEOUT_MS. When the table is full the oldest probe is
  * evicted (see disco_build_ping). */
-#define MAX_PENDING_PROBES ((ML_MAX_PEERS * 4) > 64 ? (ML_MAX_PEERS * 4) : 64)
-static disco_probe_t pending_probes[MAX_PENDING_PROBES];
+/* esphome-tailcat: with PSRAM the table is in it, made by ml_wg_mgr_task(), and has no slots
+ * before that. Without CONFIG_SPIRAM it is static. */
+#define PENDING_PROBE_SLOTS ((ML_MAX_PEERS * 4) > 64 ? (ML_MAX_PEERS * 4) : 64)
+#ifdef CONFIG_SPIRAM
+static disco_probe_t *pending_probes;
+#else
+static disco_probe_t s_probe_table[PENDING_PROBE_SLOTS];
+static disco_probe_t *pending_probes = s_probe_table;
+#endif
+#define MAX_PENDING_PROBES (pending_probes ? PENDING_PROBE_SLOTS : 0)
 static uint32_t s_disco_round;
 
 static uint32_t disco_new_round(void) {
@@ -650,14 +664,16 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     /* Set IP addresses: our VPN IP (or temporary until we get one).
      * esphome-tailcat: Tailcat alone has no IPv4 at all (0.0.0.0, so no IPv4 route ever
      * picks this netif). */
-    const bool no_tailnet = !ml_tailnet_enabled(ml);
+    const uint32_t vpn_ip = ml->vpn_ip;
+    /* The same beside a tailnet that has not answered yet: wg_update_vpn_ip sets it later. */
+    const bool no_tailnet = !ml_tailnet_enabled(ml) || (ml->tc && vpn_ip == 0);
     if (no_tailnet) {
         IP4_ADDR(&netif->ip_addr.u_addr.ip4, 0, 0, 0, 0);
-    } else if (ml->vpn_ip != 0) {
-        uint8_t a = (ml->vpn_ip >> 24) & 0xFF;
-        uint8_t b = (ml->vpn_ip >> 16) & 0xFF;
-        uint8_t c = (ml->vpn_ip >> 8) & 0xFF;
-        uint8_t d = ml->vpn_ip & 0xFF;
+    } else if (vpn_ip != 0) {
+        uint8_t a = (vpn_ip >> 24) & 0xFF;
+        uint8_t b = (vpn_ip >> 16) & 0xFF;
+        uint8_t c = (vpn_ip >> 8) & 0xFF;
+        uint8_t d = vpn_ip & 0xFF;
         IP4_ADDR(&netif->ip_addr.u_addr.ip4, a, b, c, d);
     } else {
         IP4_ADDR(&netif->ip_addr.u_addr.ip4, 100, 64, 0, 1);  /* temp */
@@ -796,21 +812,34 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     return ESP_OK;
 }
 
-/* Known gaps (release audit I1, not fixed here): this writes netif->ip_addr
- * from the wg_mgr task rather than on tcpip_thread (it runs once, before any
- * traffic, so it has not mattered in practice), and it is only called at
- * WG init: a VPN IP change received later on the long-poll is never applied
- * to the WG netif. Fixing it means dispatching netif_set_ipaddr() to
- * tcpip_thread and calling this when coord reports a new address. */
+/* esphome-tailcat: gives the WG netif our tailnet address when it was not known at WG init, or
+ * has changed. Written directly on tcpip_thread: netif_set_addr() would run the netif callbacks,
+ * and ESP-IDF's take netif->state for an esp_netif_t (see wg_netif_bring_up_in_tcpip). Tries
+ * again on the next pass if it cannot run now. */
+typedef struct {
+    struct netif *netif;
+    uint32_t ip;   /* host byte order */
+    SemaphoreHandle_t done;
+} wg_ip_ctx_t;
+
+static void wg_set_ip_in_tcpip(void *arg) {
+    wg_ip_ctx_t *ctx = (wg_ip_ctx_t *)arg;
+    ip4_addr_set_u32(ip_2_ip4(&ctx->netif->ip_addr), htonl(ctx->ip));
+    IP4_ADDR(ip_2_ip4(&ctx->netif->netmask), 255, 192, 0, 0);   /* /10, as wg_init_interface */
+    xSemaphoreGive(ctx->done);
+}
+
 static void wg_update_vpn_ip(microlink_t *ml) {
-    if (ml->wg_netif && ml->vpn_ip != 0) {
-        struct netif *netif = (struct netif *)ml->wg_netif;
-        uint8_t a = (ml->vpn_ip >> 24) & 0xFF;
-        uint8_t b = (ml->vpn_ip >> 16) & 0xFF;
-        uint8_t c = (ml->vpn_ip >> 8) & 0xFF;
-        uint8_t d = ml->vpn_ip & 0xFF;
-        IP4_ADDR(&netif->ip_addr.u_addr.ip4, a, b, c, d);
+    wg_ip_ctx_t ctx = { .netif = (struct netif *)ml->wg_netif, .ip = ml->vpn_ip };
+    if (!ctx.netif || ctx.ip == 0 ||
+        ip4_addr_get_u32(ip_2_ip4(&ctx.netif->ip_addr)) == htonl(ctx.ip)) return;
+    ctx.done = xSemaphoreCreateBinary();
+    if (!ctx.done) return;
+    if (tcpip_callback(wg_set_ip_in_tcpip, &ctx) == ERR_OK) {
+        xSemaphoreTake(ctx.done, portMAX_DELAY);
+        ESP_LOGI(TAG, "Tailnet address set on the WireGuard interface");
     }
+    vSemaphoreDelete(ctx.done);
 }
 
 /* ============================================================================
@@ -1552,6 +1581,7 @@ static void disco_build_ping(microlink_t *ml, int peer_idx, uint32_t round,
      * dropping this one: dropping the new probe left a heartbeat pong
      * unmatched, trust expired and the peer flapped to DERP and back, while
      * the oldest probe is the one least likely to still be answered. */
+    if (!pending_probes) return;   /* esphome-tailcat */
     int slot = -1;
     int oldest = 0;
     for (int i = 0; i < MAX_PENDING_PROBES; i++) {
@@ -2752,6 +2782,12 @@ static void disco_periodic_probes(microlink_t *ml) {
         int i = (start + n) % ml->peer_count;
         ml_peer_t *p = &ml->peers[i];
         if (!p->active) continue;
+        /* esphome-tailcat: a cached peer is not in WireGuard until the map confirms it, so a path
+         * to it is of no use yet. */
+        if (ml->wg_netif && p->wg_peer_index < 0) {
+            p->has_direct_path = false;
+            continue;
+        }
 
         /* Peer allowlist filter: check early so we can skip expensive work.
          * Inbound DISCO pings from any peer are still answered (don't break remote). */
@@ -2842,7 +2878,10 @@ void ml_wg_mgr_task(void *arg) {
     ESP_LOGI(TAG, "WG Manager task started (Core %d)", xPortGetCoreID());
 
     /* Initialize probe tracking (module statics survive a stop/start) */
-    memset(pending_probes, 0, sizeof(pending_probes));
+    /* esphome-tailcat: kept for the next start, so there is one table at most */
+    if (!pending_probes) pending_probes = ml_psram_calloc(PENDING_PROBE_SLOTS, sizeof(*pending_probes));
+    if (pending_probes) memset(pending_probes, 0, PENDING_PROBE_SLOTS * sizeof(*pending_probes));
+    else ESP_LOGE(TAG, "No memory for the probe table: relayed paths only");
     s_disco_round = 0;
     disco_probe_start_idx = 0;
 
@@ -2858,17 +2897,26 @@ void ml_wg_mgr_task(void *arg) {
         ESP_LOGI(TAG, "Pre-loaded %d cached peers from NVS", cached);
     }
 
-    /* Wait for registration OR shutdown before proceeding */
+    /* Wait for registration OR shutdown before proceeding.
+     * esphome-tailcat: with Tailcat on, only for a while: its phones must get in when the control
+     * plane cannot be reached or refuses us. Not with advertised routes, which are set up once,
+     * with the tailnet's addresses. */
+    const bool tc_alone_ok = ml->tc && ml->route_count == 0 && ml->route6_count == 0;
     EventBits_t wait_bits = xEventGroupWaitBits(ml->events,
                          ML_EVT_COORD_REGISTERED | ML_EVT_SHUTDOWN_REQUEST,
-                         pdFALSE, pdFALSE, portMAX_DELAY);
+                         pdFALSE, pdFALSE,
+                         tc_alone_ok ? pdMS_TO_TICKS(ML_TC_TAILNET_WAIT_MS) : portMAX_DELAY);
 
     if (wait_bits & ML_EVT_SHUTDOWN_REQUEST) {
         ESP_LOGI(TAG, "Shutdown requested before registration, exiting");
         ml_task_exit(ml, ML_TASK_BIT_WG_MGR);
     }
 
-    ESP_LOGI(TAG, "Coord registered, initializing WireGuard...");
+    if (wait_bits & ML_EVT_COORD_REGISTERED) {
+        ESP_LOGI(TAG, "Coord registered, initializing WireGuard...");
+    } else {
+        ESP_LOGW(TAG, "No tailnet yet: starting WireGuard for Tailcat");
+    }
 
     /* Initialize WireGuard interface (magicsock mode) */
     if (wg_init_interface(ml) != ESP_OK) {
@@ -2888,6 +2936,7 @@ void ml_wg_mgr_task(void *arg) {
     bool stun_cmm_sent = false;  /* One-shot: send CMMs after first STUN result */
 
     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
+        wg_update_vpn_ip(ml);   /* esphome-tailcat: before the peers that come with it */
         /* Process peer updates from coord task (and app-side requests) */
         process_peer_updates(ml);
         cmm_sweep_step(ml);
@@ -3018,7 +3067,7 @@ void ml_wg_mgr_task(void *arg) {
     }
     /* wg_mgr is the only DISCO user: drop the cached shared keys and the
      * cache's copy of our disco private key, which would otherwise outlive
-     * microlink_destroy() in static RAM. */
+     * microlink_destroy(). */
     nacl_box_shared_cache_wipe();
 
     ESP_LOGI(TAG, "WG Manager task exiting");
