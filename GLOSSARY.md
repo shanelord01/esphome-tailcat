@@ -31,7 +31,7 @@ Another node on the tailnet, such as Home Assistant at home.
 _Avoid_: peer (alone), node
 
 **Tailcat client**:
-A phone or computer reaching the device by its Tailcat address, such as the Openarc remote app.
+A phone or computer reaching the device by its Tailcat address, such as the Openarc Remote app.
 _Avoid_: peer, Tailcat peer, user
 
 ## Identity
