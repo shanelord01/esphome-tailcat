@@ -5,8 +5,8 @@
 components/tailscale/__init__.py  4
 components/tailscale/binary_sensor.py  1
 components/tailscale/button.py  3
-components/tailscale/tailscale.cpp  18
-components/tailscale/tailscale.h  10
+components/tailscale/tailscale.cpp  24
+components/tailscale/tailscale.h  11
 components/tailscale/text_sensor.py  1
 microlink/components/microlink/components/wireguard_lwip/src/wireguard.c  4
 microlink/components/microlink/components/wireguard_lwip/src/wireguard.h  6

@@ -29,6 +29,25 @@ static const char *const TAG = "tailscale";
 // esphome-tailcat: shown while the control plane refuses the registration
 static const char *const AUTH_REFUSED_HINT =
     "Tailscale refused this device: enter a new auth key, or approve it in the admin console";
+static const char *const NOT_AUTH_KEY_HINT =
+    "This key is not a Tailscale auth key: enter one that starts with tskey-auth-";
+
+// esphome-tailcat: what a key is, by its prefix (https://tailscale.com/docs/reference/key-prefixes).
+// Logs show this and never a part of the key, which can be anything the user pasted.
+static const char *auth_key_kind(const std::string &key) {
+  static const char *const KINDS[] = {"tskey-auth", "tskey-api", "tskey-client", "tskey-scim", "tskey-webhook",
+                                      "hskey-auth"};
+  for (const char *kind : KINDS) {
+    if (key.compare(0, strlen(kind), kind) == 0) return kind;
+  }
+  return key.compare(0, 6, "tskey-") == 0 ? "tskey" : "unknown";
+}
+// esphome-tailcat: false for a key Tailscale never accepts from a device. "tskey-" alone is the
+// format before key types. Other control servers have their own formats.
+static bool may_be_auth_key(const std::string &key, bool own_server) {
+  const std::string kind = auth_key_kind(key);
+  return kind == "tskey-auth" || kind == "tskey" || kind == "hskey-auth" || (own_server && kind == "unknown");
+}
 static std::atomic<bool> s_vpn_stopping{false};
 static std::atomic<microlink_t *> s_active_ml{nullptr};
 static std::atomic<bool> s_stop_in_progress{false};
@@ -167,13 +186,8 @@ void TailscaleComponent::setup() {
           this->runtime_auth_key_ = buf;
           this->auth_key_overridden_ = true;
           nvs_get_i64(nvs, "auth_ts", &this->runtime_auth_key_ts_);
-          char masked[20];
-          if (len <= 13) {
-            snprintf(masked, sizeof(masked), "(len=%u)", (unsigned)(len - 1));
-          } else {
-            snprintf(masked, sizeof(masked), "%.12s...", buf);
-          }
-          ESP_LOGI(TAG, "Runtime auth key loaded from NVS: %s", masked);
+          ESP_LOGI(TAG, "Runtime auth key loaded from NVS: %s, %u characters",  // esphome-tailcat
+                   auth_key_kind(this->runtime_auth_key_), (unsigned)(len - 1));
         }
         delete[] buf;
       }
@@ -312,19 +326,8 @@ void TailscaleComponent::start_microlink_() {
     config.tailcat_derp_port = this->tailcat_port_;
   }
 
-  // Mask the auth key: show only the prefix so "tskey-auth-..." vs "tskey-client-..."
-  // is still distinguishable in logs without leaking the secret portion.
-  char masked_key[20] = "NULL";
-  if (config.auth_key) {
-    size_t klen = strlen(config.auth_key);
-    if (klen <= 12) {
-      snprintf(masked_key, sizeof(masked_key), "(len=%u)", (unsigned)klen);
-    } else {
-      snprintf(masked_key, sizeof(masked_key), "%.12s...", config.auth_key);
-    }
-  }
   ESP_LOGI(TAG, "Calling microlink_init with auth_key=%s device=%s ctrl_host=%s",
-    masked_key,
+    config.auth_key ? auth_key_kind(config.auth_key) : "NULL",  // esphome-tailcat
     config.device_name ? config.device_name : "NULL",
     config.ctrl_host ? config.ctrl_host : "(tailscale)");
   this->ml_ = microlink_init(&config);
@@ -421,7 +424,7 @@ void TailscaleComponent::loop() {
     }
 #ifdef USE_TEXT_SENSOR
     if (this->setup_status_sensor_ != nullptr) {
-      std::string hint = this->auth_refused_ ? AUTH_REFUSED_HINT
+      std::string hint = this->auth_refused_ ? this->auth_refused_hint_()
           : this->auth_key_overridden_
           ? "Connection failed: check the saved auth key, or save an empty one to go back to the YAML key"
           : "Connection failed: check auth_key in secrets.yaml";
@@ -798,7 +801,7 @@ void TailscaleComponent::publish_state_() {
       std::string hint;
       // The state alternates between AUTH_FAILED and RECONNECTING while the key is refused.
       if (this->auth_refused_ && this->ml_ != nullptr) {
-        hint = AUTH_REFUSED_HINT;
+        hint = this->auth_refused_hint_();
       } else switch (this->current_state_) {
         case ML_STATE_REGISTERING:
           hint = "Registering... check the auth key if this persists";
@@ -1370,13 +1373,11 @@ void TailscaleComponent::save_runtime_auth_key_(const std::string &key) {
     this->auth_key_overridden_ = true;
     this->runtime_auth_key_ = key;
     this->runtime_auth_key_ts_ = timestamp;
-    char masked[20];
-    if (key.length() <= 12) {
-      snprintf(masked, sizeof(masked), "(len=%u)", (unsigned)key.length());
-    } else {
-      snprintf(masked, sizeof(masked), "%.12s...", key.c_str());
+    ESP_LOGI(TAG, "Runtime auth key saved: %s, %u characters", auth_key_kind(key),  // esphome-tailcat
+             (unsigned)key.length());
+    if (!may_be_auth_key(key, !this->login_server_.empty())) {
+      ESP_LOGW(TAG, "This is not a Tailscale auth key, which starts with tskey-auth-");
     }
-    ESP_LOGI(TAG, "Runtime auth key saved: %s", masked);
   }
 
   nvs_commit(nvs);
@@ -1393,6 +1394,12 @@ void TailscaleComponent::save_runtime_auth_key_(const std::string &key) {
     this->detach_and_stop_instance_();
   }
   this->auth_refused_ = false;
+}
+
+// esphome-tailcat
+const char *TailscaleComponent::auth_refused_hint_() const {
+  const std::string &key = this->auth_key_overridden_ ? this->runtime_auth_key_ : this->auth_key_;
+  return may_be_auth_key(key, !this->login_server_.empty()) ? AUTH_REFUSED_HINT : NOT_AUTH_KEY_HINT;
 }
 
 void TailscaleComponent::publish_auth_key_status_() {
