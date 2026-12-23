@@ -519,6 +519,7 @@ void TailscaleComponent::loop() {
   // a heap that is in full use. Without PSRAM the receive buffer may no longer
   // fit, and it never will by retrying. Restart the whole stack instead: that
   // fetches the map first, the way boot does.
+  if (this->reconnect_phase_ == RECONNECT_IDLE) this->reconnect_nomem_ = false;  // esphome-tailcat
   if ((this->reconnect_phase_ == RECONNECT_IDLE || this->reconnect_phase_ == RECONNECT_REBIND) &&
       this->ml_ != nullptr) {
     bool restart = false;
@@ -533,6 +534,7 @@ void TailscaleComponent::loop() {
       restart = true;
     }
     if (restart) {
+      this->reconnect_nomem_ = true;  // esphome-tailcat
       this->detach_and_stop_instance_();
       this->reconnect_phase_ = RECONNECT_FULL;
       this->reconnect_start_ms_ = millis();
@@ -579,6 +581,11 @@ void TailscaleComponent::loop() {
           this->reconnect_phase_ = RECONNECT_IDLE;
         } else if (this->auth_refused_) {
           ESP_LOGW(TAG, "Reconnect: the control plane refuses the auth key, a reboot would not help");
+          this->reconnect_phase_ = RECONNECT_IDLE;
+        } else if (elapsed > this->full_restart_timeout_ms_() && !this->reconnect_nomem_ &&
+                   microlink_tailcat_connected(this->ml_)) {
+          // esphome-tailcat: its relay is up, so the network works and paired phones may be connected.
+          ESP_LOGW(TAG, "Reconnect: no answer from the control plane yet, not rebooting while Tailcat is up");
           this->reconnect_phase_ = RECONNECT_IDLE;
         } else if (elapsed > this->full_restart_timeout_ms_()) {
           ESP_LOGE(TAG, "Reconnect: full restart failed after %us, rebooting device...",

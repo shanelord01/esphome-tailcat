@@ -132,7 +132,7 @@ int main(void) {
     /* Accepted, but the save fails: the same key is offered again, no restart. */
     m.key_renew.status = 2;
     nvs_fails = true;
-    ml_key_renew_answer(&m, true, false);
+    assert(!ml_key_renew_answer(&m, true, false));
     assert(m.key_renew.active && !m.key_renew.restart && memcmp(want, m.key_renew.priv, 32) == 0);
 
     /* Accepted and saved: restart asked for, no further registration, candidate gone. */

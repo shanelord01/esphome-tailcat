@@ -254,6 +254,7 @@ class TailscaleComponent : public Component {
   // connection_count_ when the rebind was requested: the rebind has succeeded
   // once the control connection came up again, i.e. the count moved on.
   uint32_t reconnect_base_count_{0};
+  bool reconnect_nomem_{false};  // esphome-tailcat: this reconnect frees memory, so it may reboot
 
   // Switch rollback state (60s dead man's switch)
   bool enable_rollback_pending_{false};

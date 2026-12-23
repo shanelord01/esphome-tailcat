@@ -5,8 +5,8 @@
 components/tailscale/__init__.py  4
 components/tailscale/binary_sensor.py  1
 components/tailscale/button.py  3
-components/tailscale/tailscale.cpp  15
-components/tailscale/tailscale.h  9
+components/tailscale/tailscale.cpp  18
+components/tailscale/tailscale.h  10
 components/tailscale/text_sensor.py  1
 microlink/components/microlink/components/wireguard_lwip/src/wireguard.c  4
 microlink/components/microlink/components/wireguard_lwip/src/wireguard.h  6
@@ -18,7 +18,7 @@ microlink/components/microlink/include/microlink_internal.h  18
 microlink/components/microlink/src/microlink.c  19  ml->key_renew.restart
 microlink/components/microlink/src/ml_coord.c  51  ml_key_renew_expired(ml)
 microlink/components/microlink/src/ml_derp.c  46
-microlink/components/microlink/src/ml_wg_mgr.c  57  ml_tailcat_accept_endpoints(ml
+microlink/components/microlink/src/ml_wg_mgr.c  62  ml_tailcat_accept_endpoints(ml
 microlink/components/microlink/src/ml_net_io.c  3
 microlink/components/microlink/src/nacl_box.c  7
 microlink/components/microlink/src/ml_filter.c  9
