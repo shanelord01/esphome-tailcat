@@ -18,6 +18,7 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 - Telemetry is removed. `disable_telemetry` is still accepted and ignored.
 - Fixes from the 20 Dec 2026 audit: forged STUN responses and replayed disco pongs can no longer move endpoints, relay pings no longer write to the TLS session from two tasks, oversized or split relay frames no longer drop the connection or fill memory, one key can no longer serve both the tailnet and Tailcat, relayed replies to Tailcat clients no longer need the tailnet relay, unchanged peers no longer rewrite flash, and malformed control messages can no longer overflow a buffer, hang the device on a date or exhaust its stack.
 - WireGuard keys are wiped sooner. Expired session keys are cleared from memory after three minutes and what is left of a peer's old session after nine, and the copies made while keys are derived, packets are encrypted or the device starts are cleared after use.
+- What a connection to a tailnet peer still resends after the peer has gone no longer leaves over Wi-Fi unencrypted. The tunnel's interface was marked down when the last session key expired, and lwIP then used the default interface.
 - Logs no longer show the first characters of the auth key, only what kind of key it is and its length. A key of the wrong kind, such as an API access token, gets a warning and its own setup status.
 
 ### Added

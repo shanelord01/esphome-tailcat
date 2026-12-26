@@ -281,6 +281,9 @@ struct wireguard_device {
 	wireguard_ip_note_fn tx_note_fn;
 	void *filter_ctx;
 
+	// esphome-tailcat: a session has existed, so the link stays up (wireguardif_update_link)
+	bool had_session;
+
 	bool valid;
 };
 

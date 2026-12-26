@@ -3547,6 +3547,9 @@ void ml_coord_task(void *arg) {
                                 send_nat_check_probe(ml);
                             } else if (stun_pkt.src_ip == ml->stun_nat_ref_ip) {
                                 ml->stun_nat_ref_port = pub_port;
+                                /* esphome-tailcat: still open (a lost probe or reply), so ask again. Not before
+                                 * this reply: a new probe replaces the transaction ID. */
+                                send_nat_check_probe(ml);
                             } else {
                                 nat_compare = true;
                                 ml->stun_secondary_port = pub_port;
@@ -3653,8 +3656,6 @@ void ml_coord_task(void *arg) {
                             ml_stun_send_probe_ipv6(ml, ml->stun_primary_ip6, ML_STUN_PRIMARY_PORT);
                         }
                     }
-                    /* esphome-tailcat: NAT check still open (a lost probe or reply), so ask again */
-                    send_nat_check_probe(ml);
                     last_stun_ms = now;
                 }
 

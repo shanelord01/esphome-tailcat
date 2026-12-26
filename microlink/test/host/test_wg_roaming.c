@@ -334,6 +334,10 @@ static void establish(void) {
 	index = add_peer(&server_side, &device_side, 1, NULL, 0);   /* learns the endpoint from the handshake */
 	(void)index;
 
+	device_side.netif.flags |= NETIF_FLAG_LINK_UP;   /* as ml_wg_mgr brings it up */
+	wireguardif_periodic(&device_side.netif);
+	REQUIRE(!(device_side.netif.flags & NETIF_FLAG_LINK_UP));
+
 	/* Device -> server: initiation */
 	REQUIRE(wireguardif_connect(&device_side.netif, server_index_on_device) == ERR_OK);
 	REQUIRE(device_side.sent == 1 && device_side.wire[0] == MESSAGE_HANDSHAKE_INITIATION);
@@ -498,6 +502,12 @@ static void test_old_session_is_wiped(void) {
 	CHECK(!back->curr_keypair.valid && !back->prev_keypair.valid && !back->next_keypair.valid);
 	CHECK(peer->last_session_millis != 0);
 	CHECK(device_endpoint_is(&ROAMED_ADDR, ROAMED_PORT));   /* not reset yet */
+	/* lwIP would send tunnel traffic out of another interface if the link went down */
+	CHECK(device_side.netif.flags & NETIF_FLAG_LINK_UP);
+	CHECK(server_side.netif.flags & NETIF_FLAG_LINK_UP);
+	device_side.netif.flags &= (u8_t)~NETIF_FLAG_LINK_UP;   /* a lost link-up is repeated */
+	wireguardif_periodic(&device_side.netif);
+	CHECK(device_side.netif.flags & NETIF_FLAG_LINK_UP);
 
 	/* The device tries again for a while and nobody answers */
 	for (x = 0; x < 2 * REJECT_AFTER_TIME; x++) {

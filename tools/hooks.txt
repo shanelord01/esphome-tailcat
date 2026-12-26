@@ -9,8 +9,8 @@ components/tailscale/tailscale.cpp  28
 components/tailscale/tailscale.h  14
 components/tailscale/text_sensor.py  1
 microlink/components/microlink/components/wireguard_lwip/src/wireguard.c  6
-microlink/components/microlink/components/wireguard_lwip/src/wireguard.h  8
-microlink/components/microlink/components/wireguard_lwip/src/wireguardif.c  22
+microlink/components/microlink/components/wireguard_lwip/src/wireguard.h  9
+microlink/components/microlink/components/wireguard_lwip/src/wireguardif.c  23
 microlink/components/microlink/components/wireguard_lwip/src/wireguardif.h  4
 microlink/components/microlink/components/wireguard_lwip/src/wireguard-platform-esp32.c  2  ts_load_legacy_base()
 microlink/components/microlink/components/wireguard_lwip/src/crypto/refc/blake2s.c  2

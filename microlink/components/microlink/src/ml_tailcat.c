@@ -368,7 +368,7 @@ void ml_tailcat_set_route_netif(struct netif *netif) {   /* tcpip thread only */
 #if defined(CONFIG_LWIP_HOOK_IP6_ROUTE_CUSTOM)
 struct netif *lwip_hook_ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest) {
     (void)src;
-    /* No up/link check: wireguardif takes the link down while no peer has a session, and a
+    /* No up/link check: wireguardif takes the link down until the first session, and a
      * reply must then still go to the tunnel (which starts a handshake or refuses it), never
      * out of Wi-Fi in clear text. s_tc_netif is only set while the netif exists. */
     struct netif *n = s_tc_netif;

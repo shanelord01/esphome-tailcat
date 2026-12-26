@@ -137,8 +137,8 @@ void wireguardif_disable_socket_bind(void) {
 //    deadlock as soon as the mailbox is full under RX load.
 //  - Elsewhere: tcpip_try_callback(), fire-and-forget and non-blocking.
 //    Nothing here depends on the flag having changed before returning, and
-//    a post dropped on a full mailbox is retried: link-up is re-checked on
-//    every data packet, link-down on every periodic tick.
+//    a post dropped on a full mailbox is retried: both are re-checked on
+//    every periodic tick, link-up on every data packet too.
 static void netif_set_link_up_in_tcpip(void *arg) {
 	netif_set_link_up((struct netif *)arg);
 }
@@ -160,6 +160,7 @@ static void wireguardif_set_link(struct netif *netif, bool up) {
 }
 
 static void wireguardif_mark_link_up(struct netif *netif) {
+	((struct wireguard_device *)netif->state)->had_session = true;
 	// One call site is per-data-packet (wireguard_process_data_message()'s
 	// defensive "make sure link is reported as up"), not just per-handshake -
 	// skip the dispatch entirely once the flag is already set, so the common
@@ -173,16 +174,25 @@ static void wireguardif_mark_link_up(struct netif *netif) {
 	wireguardif_set_link(netif, true);
 }
 
-// Both call sites (wireguardif_tmr() and wireguardif_periodic(), the periodic
-// per-peer keepalive/rekey/timeout sweep) run once per tick, not once per
-// packet, but still worth skipping the dispatch once the flag is already
-// clear (the common steady-state case, either "link up" or "link already
-// reported down").
+// Called once per tick by wireguardif_update_link() until the first session.
+// Skips the dispatch once the flag is already clear.
 static void wireguardif_mark_link_down(struct netif *netif) {
 	if (!(netif->flags & NETIF_FLAG_LINK_UP)) {
 		return;
 	}
 	wireguardif_set_link(netif, false);
+}
+
+// esphome-tailcat: the link is down until the first session and then stays up. lwIP skips an
+// interface whose link is down, so what a TCP connection to a gone peer still resends would leave
+// by the default interface in clear text. With the link up it is refused here until there is a new
+// session. Run on every tick, so a link-up that was lost or overtaken by a link-down is repeated.
+static void wireguardif_update_link(struct wireguard_device *device, bool has_keys) {
+	if (has_keys || device->had_session) {
+		wireguardif_mark_link_up(device->netif);
+	} else {
+		wireguardif_mark_link_down(device->netif);
+	}
 }
 
 
@@ -1544,10 +1554,7 @@ static void wireguardif_tmr(void *arg) {
 		}
 	}
 
-	if (!link_up) {
-		// Clear the IF-UP flag on netif
-		wireguardif_mark_link_down(device->netif);
-	}
+	wireguardif_update_link(device, link_up);
 }
 
 void wireguardif_periodic(struct netif *netif) {
@@ -1565,9 +1572,7 @@ void wireguardif_periodic(struct netif *netif) {
 			link_up = true;
 		}
 	}
-	if (!link_up) {
-		wireguardif_mark_link_down(device->netif);
-	}
+	wireguardif_update_link(device, link_up);
 }
 
 err_t wireguardif_init(struct netif *netif) {
@@ -1671,7 +1676,7 @@ err_t wireguardif_init(struct netif *netif) {
 								netif->hwaddr_len = 0;
 								netif->mtu = WIREGUARDIF_MTU;
 								// We set up no state flags here - caller should set them
-								// NETIF_FLAG_LINK_UP is automatically set/cleared when at least one peer is connected
+								// NETIF_FLAG_LINK_UP is cleared until the first session and then stays set, see wireguardif_update_link()
 								netif->flags = 0;
 
 								udp_recv(udp, wireguardif_network_rx, device);

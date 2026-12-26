@@ -92,6 +92,10 @@ Tailcat's tunnel is IPv6 only, MTU 1280. Addresses are `fd7a:115c:a1e0::/48` fol
 - `lwip_hook_ip6_route` sends anything for the /48 to the WireGuard netif, even while its link
   is down (no session yet). Falling back to the default route would send a reply out of Wi-Fi in
   clear text. `wireguardif_output_ip6` then encrypts it, starts a handshake or refuses it.
+  IPv4 has no such hook: there the link staying up after the first session does this.
+- Known limit: if the network the device is on hands out a DNS server in 100.64.0.0/10, lookups go
+  into the tunnel once there has been a session, and a dropped connection cannot come back until
+  the VPN or the device restarts.
 - Each WireGuard peer can hold one IPv6 address, an exact /128. Output goes only to the peer that
   owns the destination. Multicast output (lwIP's router solicitations) is dropped quietly.
 
