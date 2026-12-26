@@ -540,6 +540,36 @@ static void test_wipe_keeps_the_relay(void) {
 	CHECK(ip_addr_isany(&peer->ip) && peer->port == 0);
 }
 
+/* An address learned from the peer's packets is used while packets come from it, and no longer. */
+static void test_learned_endpoint_expires(void) {
+	struct wireguard_peer *peer = server_on_device();
+
+	server_sends_data();
+	deliver(&device_side, server_side.wire, server_side.wire_len, &ROAMED_ADDR, ROAMED_PORT);
+	REQUIRE(device_endpoint_is(&ROAMED_ADDR, ROAMED_PORT));
+	clock_ms += 14000;
+	CHECK(!wireguardif_expire_endpoint(&device_side.netif, server_index_on_device, 15));
+	server_sends_data();
+	deliver(&device_side, server_side.wire, server_side.wire_len, &ROAMED_ADDR, ROAMED_PORT);
+	clock_ms += 14000;
+	CHECK(!wireguardif_expire_endpoint(&device_side.netif, server_index_on_device, 15));
+
+	/* A relayed packet has no address and does not count */
+	server_sends_data();
+	deliver(&device_side, server_side.wire, server_side.wire_len, IP4_ADDR_ANY, 0);
+	CHECK(device_endpoint_is(&ROAMED_ADDR, ROAMED_PORT));
+	clock_ms += 1000;
+	CHECK(wireguardif_expire_endpoint(&device_side.netif, server_index_on_device, 15));
+	CHECK(ip_addr_isany(&peer->ip) && peer->port == 0);
+	CHECK(peer->curr_keypair.valid);   /* the session goes on over the relay */
+	CHECK(!wireguardif_expire_endpoint(&device_side.netif, server_index_on_device, 15));
+
+	/* The next direct packet brings the address back */
+	server_sends_data();
+	deliver(&device_side, server_side.wire, server_side.wire_len, &ROAMED_ADDR, ROAMED_PORT);
+	CHECK(device_endpoint_is(&ROAMED_ADDR, ROAMED_PORT));
+}
+
 static void test_base64_padding(void) {
 	uint8_t out[4];
 	size_t len = sizeof(out);
@@ -561,6 +591,7 @@ int main(void) {
 	test_fresh_packet_still_roams();
 	test_replayed_keepalive_changes_nothing();
 	test_unauthenticated_packet_changes_nothing();
+	test_learned_endpoint_expires();
 	test_old_session_is_wiped();
 	test_wipe_keeps_the_relay();
 	test_base64_padding();

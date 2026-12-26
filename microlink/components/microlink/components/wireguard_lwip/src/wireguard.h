@@ -162,6 +162,8 @@ struct wireguard_peer {
 	// This is the latest received IP/port
 	ip_addr_t ip;
 	u16_t port;
+	// esphome-tailcat: when an authenticated packet last came from ip/port directly, not over the relay
+	uint32_t last_direct_rx;
 	// keep-alive interval in seconds, 0 is disable
 	uint16_t keepalive_interval;
 

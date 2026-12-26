@@ -28,7 +28,7 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 ### Fixed
 
 - A Tailcat app that was closed and opened again no longer waits about 5 seconds to reconnect. The device now sees that it is a new start and answers over the relay instead of the old direct path. This needs a Tailcat client newer than v0.8.0.
-- A peer whose direct path ended while it had no session is answered over the relay when it comes back. The device could keep sending to the old address, so the peer connected but got no data.
+- A peer whose direct path ended while it had no session is answered over the relay when it comes back. The device could keep sending to the old address, so the peer connected but got no data. The same goes for an address the device learned only from the peer's own packets: it is dropped after 15 seconds with nothing from it, unless the relay is down.
 - The NAT type check compares the answers of two different STUN servers, asks the second one again if no answer came, and starts over with each connection. A lost answer could report a symmetric NAT as a cone NAT until the next restart.
 - A VPN restart waits up to 70 seconds for the old instance to stop, instead of 30. After that a new one starts beside it.
 - An identity that could not be saved to flash is reported in the log. Before, the device started as a new node after the next restart with no explanation.

@@ -9,9 +9,9 @@ components/tailscale/tailscale.cpp  28
 components/tailscale/tailscale.h  14
 components/tailscale/text_sensor.py  1
 microlink/components/microlink/components/wireguard_lwip/src/wireguard.c  6
-microlink/components/microlink/components/wireguard_lwip/src/wireguard.h  7
-microlink/components/microlink/components/wireguard_lwip/src/wireguardif.c  20
-microlink/components/microlink/components/wireguard_lwip/src/wireguardif.h  3
+microlink/components/microlink/components/wireguard_lwip/src/wireguard.h  8
+microlink/components/microlink/components/wireguard_lwip/src/wireguardif.c  22
+microlink/components/microlink/components/wireguard_lwip/src/wireguardif.h  4
 microlink/components/microlink/components/wireguard_lwip/src/wireguard-platform-esp32.c  2  ts_load_legacy_base()
 microlink/components/microlink/components/wireguard_lwip/src/crypto/refc/blake2s.c  2
 microlink/components/microlink/components/wireguard_lwip/src/crypto/refc/chacha20.c  1
@@ -22,7 +22,7 @@ microlink/components/microlink/include/microlink_internal.h  21
 microlink/components/microlink/src/microlink.c  23  ml->key_renew.restart
 microlink/components/microlink/src/ml_coord.c  56  ml_key_renew_expired(ml)
 microlink/components/microlink/src/ml_derp.c  46
-microlink/components/microlink/src/ml_wg_mgr.c  69  ml_tailcat_accept_endpoints(ml
+microlink/components/microlink/src/ml_wg_mgr.c  70  ml_tailcat_accept_endpoints(ml
 microlink/components/microlink/src/ml_net_io.c  3
 microlink/components/microlink/src/nacl_box.c  7
 microlink/components/microlink/src/ml_filter.c  9

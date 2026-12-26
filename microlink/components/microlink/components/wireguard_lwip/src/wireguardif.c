@@ -209,6 +209,7 @@ static void update_peer_addr(struct wireguard_peer *peer, const ip_addr_t *addr,
 	WG_DEBUG("[WG] update_peer_addr: %s:%u", ipaddr_ntoa(addr), port);
 	peer->ip = *addr;
 	peer->port = port;
+	peer->last_direct_rx = wireguard_sys_now();   // esphome-tailcat
 }
 
 static void update_peer_addr_locked(struct wireguard_peer *peer, const ip_addr_t *addr, u16_t port) {
@@ -1302,6 +1303,22 @@ err_t wireguardif_set_endpoint(struct netif *netif, u8_t peer_index, const ip_ad
 		wg_state_unlock();
 	}
 	return result;
+}
+
+// esphome-tailcat
+bool wireguardif_expire_endpoint(struct netif *netif, u8_t peer_index, u32_t max_age_s) {
+	struct wireguard_peer *peer;
+	bool expired = false;
+	if (wireguardif_lookup_peer(netif, peer_index, &peer) == ERR_OK) {
+		wg_state_lock();
+		if (!ip_addr_isany(&peer->ip) && wireguard_expired(peer->last_direct_rx, max_age_s)) {
+			ip_addr_set_any(false, &peer->ip);
+			peer->port = 0;
+			expired = true;
+		}
+		wg_state_unlock();
+	}
+	return expired;
 }
 
 err_t wireguardif_add_peer(struct netif *netif, struct wireguardif_peer *p, u8_t *peer_index) {

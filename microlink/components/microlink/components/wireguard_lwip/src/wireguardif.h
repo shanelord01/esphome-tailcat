@@ -138,6 +138,11 @@ err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip
 // a handshake (roaming an established session). ip_addr_any = via DERP.
 err_t wireguardif_set_endpoint(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, u16_t port);
 
+// esphome-tailcat: send to the peer over the relay again if nothing authenticated came from it
+// directly for max_age_s seconds. No handshake. Returns true if there was an address to clear.
+// Only for a peer without a confirmed path: an address set here by hand counts as old at once.
+bool wireguardif_expire_endpoint(struct netif *netif, u8_t peer_index, u32_t max_age_s);
+
 // Clear the DERP / UDP output callbacks and their contexts. Output then
 // fails with ERR_RTE/ERR_CONN instead of calling back into the owner. For a
 // netif that has to be leaked while lwIP may still route through it.

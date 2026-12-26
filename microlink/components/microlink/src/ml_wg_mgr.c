@@ -2831,6 +2831,16 @@ static void disco_periodic_probes(microlink_t *ml) {
         bool peer_allowed = ml_config_peer_is_allowed(
             ml->config_httpd, p->vpn_ip);
 
+        /* esphome-tailcat: WireGuard also learns an address from the packets that come from it. One
+         * that no pong of ours confirmed has no trust to expire, so it goes once the peer has been
+         * quiet there as long as a confirmed path may be. Not while its relay is down: the address
+         * may be the only way to it. */
+        if (ml->wg_netif && !p->has_direct_path && ml_relay_for_key(ml, p->public_key)->conn->connected &&
+            wireguardif_expire_endpoint((struct netif *)ml->wg_netif, (u8_t)p->wg_peer_index,
+                                        ML_DISCO_TRUST_DURATION_MS / 1000)) {
+            ESP_LOGI(TAG, "Nothing direct from %s any more, reverting to DERP", p->hostname);
+        }
+
         /* Check if direct path trust has expired (always runs, not throttled) */
         if (p->has_direct_path && now > p->trust_until_ms) {
             ESP_LOGI(TAG, "Direct path to %s expired, reverting to DERP", p->hostname);
