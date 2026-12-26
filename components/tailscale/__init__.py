@@ -48,6 +48,7 @@ CONF_NETCHECK_OVERRIDE_THRESHOLD = "netcheck_override_threshold"
 CONF_IPN_VERSION = "ipn_version"
 CONF_NETMAP_BUFFER_KB = "netmap_buffer_kb"
 CONF_DERP_REGION = "derp_region"
+CONF_WIREGUARD_PORT = "wireguard_port"  # esphome-tailcat
 CONF_TAILCAT = "tailcat"
 CONF_ALLOW = "allow"
 CONF_DERP_HOST = "derp_host"
@@ -205,6 +206,7 @@ CONFIG_SCHEMA = cv.All(
             # the built-in default (4, Frankfurt). A region the tailnet's DERP map
             # does not have falls back to one it has. See the README.
             cv.Optional(CONF_DERP_REGION): cv.int_range(min=1, max=65535),
+            cv.Optional(CONF_WIREGUARD_PORT): cv.int_range(min=1024, max=65535),
             # esphome-tailcat: a Tailcat server, beside the tailnet when auth_key is set and
             # alone when it is not (see UPSTREAM.md).
             cv.Optional(CONF_TAILCAT): cv.All(TAILCAT_SCHEMA, _validate_tailcat_relay),
@@ -235,6 +237,8 @@ async def to_code(config):
     cg.add(var.set_derp_tls_verify(config[CONF_DERP_TLS_VERIFY]))
     if CONF_DERP_REGION in config:
         cg.add(var.set_derp_region(config[CONF_DERP_REGION]))
+    if CONF_WIREGUARD_PORT in config:
+        cg.add(var.set_wireguard_port(config[CONF_WIREGUARD_PORT]))
     cg.add(
         var.set_netcheck_override_threshold(
             config[CONF_NETCHECK_OVERRIDE_THRESHOLD].total_milliseconds

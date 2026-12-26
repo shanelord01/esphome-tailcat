@@ -67,55 +67,44 @@ static esp_err_t load_or_generate_keys(microlink_t *ml) {
         return ESP_OK;
     }
 
-    size_t key_len = 32;
-    bool need_save = false;
-
-    /* Machine key */
-    if (nvs_get_blob(nvs, NVS_KEY_MACHINE_PRI, ml->machine_private_key, &key_len) != ESP_OK) {
-        generate_keypair(ml->machine_private_key, ml->machine_public_key);
-        need_save = true;
-        ESP_LOGI(TAG, "Generated new machine key");
-    } else {
-        key_len = 32;
-        nvs_get_blob(nvs, NVS_KEY_MACHINE_PUB, ml->machine_public_key, &key_len);
+    /* esphome-tailcat: public keys are derived from the private ones, as a power cut while a key is
+     * replaced can leave the saved one behind, and a key that could not be saved is reported. */
+    const struct {
+        const char *pri_name, *pub_name;
+        uint8_t *pri, *pub;
+    } keys[] = {
+        { NVS_KEY_MACHINE_PRI, NVS_KEY_MACHINE_PUB, ml->machine_private_key, ml->machine_public_key },
+        { NVS_KEY_WG_PRI, NVS_KEY_WG_PUB, ml->wg_private_key, ml->wg_public_key },
+        { NVS_KEY_DISCO_PRI, NVS_KEY_DISCO_PUB, ml->disco_private_key, ml->disco_public_key },
+    };
+    bool generated = false;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        size_t len = 32;
+        err = nvs_get_blob(nvs, keys[i].pri_name, keys[i].pri, &len);
+        if (err == ESP_OK && len == 32) {
+            x25519_base(keys[i].pub, keys[i].pri, 1);
+            continue;
+        }
+        generate_keypair(keys[i].pri, keys[i].pub);
+        generated = true;
+        if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND && err != ESP_ERR_NVS_INVALID_LENGTH) {
+            /* The saved key may still be good, so it is not overwritten. */
+            ESP_LOGE(TAG, "Could not read %s (%s): using a temporary key until the next restart",
+                     keys[i].pri_name, esp_err_to_name(err));
+            continue;
+        }
+        ESP_LOGI(TAG, "Generated new key (%s)", keys[i].pri_name);
+        err = nvs_set_blob(nvs, keys[i].pri_name, keys[i].pri, 32);
+        if (err == ESP_OK) err = nvs_set_blob(nvs, keys[i].pub_name, keys[i].pub, 32);
+        if (err == ESP_OK) err = nvs_commit(nvs);
+        if (err != ESP_OK) {
+            /* It works until the next restart. After that the device is a new node and needs
+             * a valid auth key to register again. */
+            ESP_LOGE(TAG, "Could not save %s (%s): this identity will not survive a restart",
+                     keys[i].pri_name, esp_err_to_name(err));
+        }
     }
-
-    /* WireGuard key */
-    key_len = 32;
-    if (nvs_get_blob(nvs, NVS_KEY_WG_PRI, ml->wg_private_key, &key_len) != ESP_OK) {
-        generate_keypair(ml->wg_private_key, ml->wg_public_key);
-        need_save = true;
-        ESP_LOGI(TAG, "Generated new WireGuard key");
-    } else {
-        key_len = 32;
-        /* esphome-tailcat: derived, as a power cut while a key is replaced can leave the saved
-         * public key behind the private one. */
-        x25519_base(ml->wg_public_key, ml->wg_private_key, 1);
-    }
-
-    /* DISCO key */
-    key_len = 32;
-    if (nvs_get_blob(nvs, NVS_KEY_DISCO_PRI, ml->disco_private_key, &key_len) != ESP_OK) {
-        generate_keypair(ml->disco_private_key, ml->disco_public_key);
-        need_save = true;
-        ESP_LOGI(TAG, "Generated new DISCO key");
-    } else {
-        key_len = 32;
-        nvs_get_blob(nvs, NVS_KEY_DISCO_PUB, ml->disco_public_key, &key_len);
-    }
-
-    if (need_save) {
-        nvs_set_blob(nvs, NVS_KEY_MACHINE_PRI, ml->machine_private_key, 32);
-        nvs_set_blob(nvs, NVS_KEY_MACHINE_PUB, ml->machine_public_key, 32);
-        nvs_set_blob(nvs, NVS_KEY_WG_PRI, ml->wg_private_key, 32);
-        nvs_set_blob(nvs, NVS_KEY_WG_PUB, ml->wg_public_key, 32);
-        nvs_set_blob(nvs, NVS_KEY_DISCO_PRI, ml->disco_private_key, 32);
-        nvs_set_blob(nvs, NVS_KEY_DISCO_PUB, ml->disco_public_key, 32);
-        nvs_commit(nvs);
-        ESP_LOGI(TAG, "Keys saved to NVS");
-    } else {
-        ESP_LOGI(TAG, "Keys loaded from NVS");
-    }
+    ESP_LOGI(TAG, "Keys %s", generated ? "generated" : "loaded from NVS");
 
     nvs_close(nvs);
     return ESP_OK;
@@ -712,7 +701,7 @@ esp_err_t microlink_start(microlink_t *ml) {
 
 bsd_socket_fallback:
 #endif
-    /* Create DISCO/magicsock UDP socket (port 51820 = WireGuard standard)
+    /* Create DISCO/magicsock UDP socket (config.wg_port, 51820 by default)
      * This is the single socket for ALL direct UDP traffic: DISCO pings/pongs,
      * CallMeMaybe probes, and WireGuard encrypted data.
      * Matches v1 microlink_disco_init() and tailscale's pconn4. */
@@ -720,11 +709,11 @@ bsd_socket_fallback:
     if (ml->disco_sock4 >= 0) {
         struct sockaddr_in bind_addr = {
             .sin_family = AF_INET,
-            .sin_port = htons(51820),
+            .sin_port = htons(ML_WG_PORT(ml)),   /* esphome-tailcat */
             .sin_addr.s_addr = INADDR_ANY,
         };
         if (ml_bind(ml->disco_sock4, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
-            ESP_LOGW(TAG, "Failed to bind port 51820 (errno=%d), trying ephemeral", errno);
+            ESP_LOGW(TAG, "Failed to bind port %u (errno=%d), trying ephemeral", (unsigned)ML_WG_PORT(ml), errno);
             bind_addr.sin_port = 0;
             ml_bind(ml->disco_sock4, (struct sockaddr *)&bind_addr, sizeof(bind_addr));
         }
@@ -742,7 +731,9 @@ bsd_socket_fallback:
         /* Record the actual bound port (getsockname not wrapped — AT sockets use stored port) */
         struct sockaddr_in local_addr;
         socklen_t addr_len = sizeof(local_addr);
-        getsockname(ml->disco_sock4, (struct sockaddr *)&local_addr, &addr_len);
+        if (getsockname(ml->disco_sock4, (struct sockaddr *)&local_addr, &addr_len) != 0) {
+            local_addr.sin_port = bind_addr.sin_port;   /* esphome-tailcat */
+        }
         ml->disco_local_port = ntohs(local_addr.sin_port);
         ESP_LOGI(TAG, "DISCO/magicsock UDP socket bound to port %d", ml->disco_local_port);
     } else {
@@ -873,10 +864,11 @@ esp_err_t microlink_rebind(microlink_t *ml) {
     if (ml->disco_sock4 >= 0) {
         struct sockaddr_in bind_addr = {
             .sin_family = AF_INET,
-            .sin_port = htons(51820),
+            .sin_port = htons(ML_WG_PORT(ml)),   /* esphome-tailcat */
             .sin_addr.s_addr = INADDR_ANY,
         };
         if (ml_bind(ml->disco_sock4, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+            ESP_LOGW(TAG, "Rebind: port %u is taken (errno=%d), trying ephemeral", (unsigned)ML_WG_PORT(ml), errno);
             bind_addr.sin_port = 0;
             ml_bind(ml->disco_sock4, (struct sockaddr *)&bind_addr, sizeof(bind_addr));
         }
@@ -887,7 +879,9 @@ esp_err_t microlink_rebind(microlink_t *ml) {
 
         struct sockaddr_in local_addr;
         socklen_t addr_len = sizeof(local_addr);
-        getsockname(ml->disco_sock4, (struct sockaddr *)&local_addr, &addr_len);
+        if (getsockname(ml->disco_sock4, (struct sockaddr *)&local_addr, &addr_len) != 0) {
+            local_addr.sin_port = bind_addr.sin_port;   /* esphome-tailcat */
+        }
         ml->disco_local_port = ntohs(local_addr.sin_port);
         ESP_LOGI(TAG, "Rebind: DISCO socket rebound to port %d", ml->disco_local_port);
     } else {

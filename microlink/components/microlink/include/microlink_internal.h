@@ -133,6 +133,10 @@ extern "C" {
 #define ML_CTRL_HOST            "controlplane.tailscale.com"
 #endif
 #define ML_CTRL_PORT            443
+
+/* esphome-tailcat: the port the WireGuard/DISCO socket asks for. The one it got, if that was
+ * taken, is ml->disco_local_port. */
+#define ML_WG_PORT(ml)          ((uint16_t)((ml)->config.wg_port ? (ml)->config.wg_port : 51820))
 #define ML_CTRL_PROTOCOL_VER    131
 
 /* DISCO timing (from tailscaled - MUST match for correct behavior) */
@@ -341,6 +345,7 @@ typedef struct {
     /* Identity */
     int64_t node_id;            /* tailcfg NodeID (0 = not yet known, e.g. NVS cache) */
     uint8_t kind;               /* esphome-tailcat: ML_PEER_KIND_*, set before active */
+    uint8_t tc_instance[8];     /* esphome-tailcat: a Tailcat client's process (its last meow), 0 = not sent */
     uint32_t netmap_gen;        /* last full-netmap generation that listed this peer */
     uint32_t vpn_ip;
     uint8_t vpn_ip6[16];        /* tailnet IPv6 address, if has_ip6 */
@@ -633,6 +638,10 @@ struct microlink_s {
     uint16_t stun_secondary_port;   /* Mapped port from second STUN server */
     bool stun_nat_checked;          /* true if symmetric NAT check completed */
     bool nat_mapping_varies;        /* true = symmetric NAT (direct won't work) */
+    /* esphome-tailcat: the check compares two different servers' replies */
+    uint32_t stun_nat_ref_ip;       /* STUN server of the first mapping */
+    uint16_t stun_nat_ref_port;     /* our mapped port as that server saw it */
+    uint8_t stun_nat_tries;         /* probes sent to a second server */
 
     /* DERP map (parsed from MapResponse, owned by coord task) */
     ml_derp_region_t derp_regions[ML_MAX_DERP_REGIONS];

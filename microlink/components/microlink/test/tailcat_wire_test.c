@@ -56,6 +56,24 @@ int main(void) {
     CHECK(n == strlen(want_region));
     CHECK(strcmp(out, want_region) == 0);
 
+    /* A meow ping's instance ID: there only when all 8 bytes are. */
+    uint8_t meow[ML_TC_MEOW_PING_LEN + ML_TC_MEOW_INSTANCE_LEN + 3] = { 0 }, node[32], disco[32];
+    uint8_t id[ML_TC_MEOW_INSTANCE_LEN];
+    const uint8_t no_id[ML_TC_MEOW_INSTANCE_LEN] = { 0 };
+    memcpy(meow, "meow\x01", 5);
+    seq(meow + 5, 0x01);
+    seq(meow + 37, 0x41);
+    for (int i = 0; i < ML_TC_MEOW_INSTANCE_LEN; i++) meow[ML_TC_MEOW_PING_LEN + i] = (uint8_t)(0xa0 + i);
+    CHECK(ml_tc_parse_meow_ping(meow, ML_TC_MEOW_PING_LEN + ML_TC_MEOW_INSTANCE_LEN, node, disco));
+    ml_tc_parse_meow_instance(meow, ML_TC_MEOW_PING_LEN + ML_TC_MEOW_INSTANCE_LEN, id);
+    CHECK(memcmp(id, meow + ML_TC_MEOW_PING_LEN, sizeof(id)) == 0);
+    ml_tc_parse_meow_instance(meow, sizeof(meow), id);
+    CHECK(memcmp(id, meow + ML_TC_MEOW_PING_LEN, sizeof(id)) == 0);
+    ml_tc_parse_meow_instance(meow, ML_TC_MEOW_PING_LEN + ML_TC_MEOW_INSTANCE_LEN - 1, id);
+    CHECK(memcmp(id, no_id, sizeof(id)) == 0);
+    ml_tc_parse_meow_instance(meow, ML_TC_MEOW_PING_LEN, id);
+    CHECK(memcmp(id, no_id, sizeof(id)) == 0);
+
     /* Too small an output buffer, a missing region and an empty host are refused. */
     CHECK(ml_tc_encode_address(&ci, out, 20) == 0);
     ci.region_id = 0;

@@ -1,6 +1,7 @@
 #include "tailscale.h"
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
+#include "esphome/core/helpers.h"  // esphome-tailcat: get_mac_address_raw
 #include "esphome/components/network/util.h"
 #ifdef USE_API
 #include "esphome/components/api/api_server.h"
@@ -52,7 +53,9 @@ static std::atomic<bool> s_vpn_stopping{false};
 static std::atomic<microlink_t *> s_active_ml{nullptr};
 static std::atomic<bool> s_stop_in_progress{false};
 static uint32_t s_stop_start_ms{0};
-static constexpr uint32_t STOP_TIMEOUT_MS = 30000;
+// esphome-tailcat: longer than microlink_stop_task can take (stop, 5 s, and stop again in destroy).
+// Any shorter and a new instance starts while the old one is still being torn down.
+static constexpr uint32_t STOP_TIMEOUT_MS = 2 * CONFIG_ML_STOP_TIMEOUT_MS + 10000;
 // Reconnect ladder: rebind -> full restart -> reboot. A rebind re-registers and
 // fetches the tailnet map again; a full restart also has to stop the old
 // instance first, and a reboot is the last resort, so it gets the most time.
@@ -307,6 +310,7 @@ void TailscaleComponent::start_microlink_() {
   config.netcheck_override_threshold_ms = this->netcheck_override_threshold_ms_;
   config.derp_tls_no_verify = !this->derp_tls_verify_;
   config.preferred_derp_region = this->derp_region_;
+  config.wg_port = this->local_port_();  // esphome-tailcat
   // Hostinfo.IPNVersion: tailscale parses this as version.Long() ("x.y.z-t<hash>-g<hash>");
   // a value missing the hash suffix is silently not displayed, so accept a bare "1.98.9"
   // and append synthetic hashes. Empty => field omitted entirely (the default).
@@ -603,6 +607,23 @@ void TailscaleComponent::loop() {
   }
 }
 
+// esphome-tailcat: local UDP port of the WireGuard/DISCO socket. A router keeps the port of only one
+// device behind it and maps the others that use the same one to a different external port per
+// destination, so they look like they are behind a symmetric NAT. A port from the MAC address
+// is different per device and the same after every boot.
+uint16_t TailscaleComponent::local_port_() const {
+  if (this->wireguard_port_ != 0)
+    return this->wireguard_port_;
+  uint8_t mac[6];
+  get_mac_address_raw(mac);
+  uint32_t h = 2166136261u;  // FNV-1a
+  for (uint8_t b : mac) {
+    h ^= b;
+    h *= 16777619u;
+  }
+  return static_cast<uint16_t>(49152u + (h % 16384u));  // dynamic port range
+}
+
 void TailscaleComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "Tailscale:");
   ESP_LOGCONFIG(TAG, "  Hostname: %s", this->hostname_.empty() ? "(auto)" : this->hostname_.c_str());
@@ -617,6 +638,8 @@ void TailscaleComponent::dump_config() {
   if (this->derp_region_ != 0) {
     ESP_LOGCONFIG(TAG, "  Home DERP Region: %u (set in YAML)", (unsigned) this->derp_region_);
   }
+  ESP_LOGCONFIG(TAG, "  WireGuard Port: %u (%s)", (unsigned) this->local_port_(),
+                this->wireguard_port_ != 0 ? "set in YAML" : "from the MAC address");
   if (this->tailcat_) {
     // The address itself is printed on the serial console only (it holds the pre-shared key).
     if (!this->tailcat_host_.empty()) {

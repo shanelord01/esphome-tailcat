@@ -17,14 +17,21 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 - IP forwarding is off, so tailnet peers can no longer send packets through the device into its LAN.
 - Telemetry is removed. `disable_telemetry` is still accepted and ignored.
 - Fixes from the 20 Dec 2026 audit: forged STUN responses and replayed disco pongs can no longer move endpoints, relay pings no longer write to the TLS session from two tasks, oversized or split relay frames no longer drop the connection or fill memory, one key can no longer serve both the tailnet and Tailcat, relayed replies to Tailcat clients no longer need the tailnet relay, unchanged peers no longer rewrite flash, and malformed control messages can no longer overflow a buffer, hang the device on a date or exhaust its stack.
+- WireGuard keys are wiped sooner. Expired session keys are cleared from memory after three minutes and what is left of a peer's old session after nine, and the copies made while keys are derived, packets are encrypted or the device starts are cleared after use.
 - Logs no longer show the first characters of the auth key, only what kind of key it is and its length. A key of the wrong kind, such as an API access token, gets a warning and its own setup status.
 
 ### Added
 
+- `wireguard_port` sets the local UDP port for direct connections. See "Changed" for the default.
 - The `debug_log` switch writes a step-by-step remote access log under the tag `vpn_diag`: relay connects, disco, Tailcat joins and WireGuard handshakes with their path, why a packet is ignored, and a summary of each relay every minute. No private keys, pre-shared keys, auth key or Tailcat address are logged. See "Remote access diagnostics" in the README.
 
 ### Fixed
 
+- A Tailcat app that was closed and opened again no longer waits about 5 seconds to reconnect. The device now sees that it is a new start and answers over the relay instead of the old direct path. This needs a Tailcat client newer than v0.8.0.
+- A peer whose direct path ended while it had no session is answered over the relay when it comes back. The device could keep sending to the old address, so the peer connected but got no data.
+- The NAT type check compares the answers of two different STUN servers, asks the second one again if no answer came, and starts over with each connection. A lost answer could report a symmetric NAT as a cone NAT until the next restart.
+- A VPN restart waits up to 70 seconds for the old instance to stop, instead of 30. After that a new one starts beside it.
+- An identity that could not be saved to flash is reported in the log. Before, the device started as a new node after the next restart with no explanation.
 - A relay connection on a lossy mobile link is no longer dropped when a write stalls for half a second. A write may now make no progress for 5 s before the connection is given up.
 - A relay connection the network has silently dropped is found and replaced: after 75 s with nothing received the device pings the relay, and reconnects if no answer comes within 20 s.
 - A Tailcat client that is restarted a few times can still connect directly. Each start uses a new port, and the device kept the old addresses, so its list of 8 filled after about two starts and later ones stayed on the relay until the device restarted. A client's new address list now replaces its old one, and all of it is read, not only the first 8 entries. Tailnet peers are not affected.
@@ -37,6 +44,7 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ### Changed
 
+- Direct connections use a UDP port of the device's own, from 49152 up, instead of 51820 on every device. With the same port on two devices behind one router, one of them usually stayed on the relay. If a firewall rule or port forward names 51820, set `wireguard_port: 51820`.
 - The setup status reads `Connected, <address>` once the device is on the tailnet, instead of a `use_address` tip and a link. The tip is still in the log. The key expiry warning and the failed connection messages are plainer too.
 - The auth key status reads `Added <date and time>` for a key entered at run time, instead of `Override (<date and time>)`.
 - The path probe table and the shared-key cache are in PSRAM where there is some, so a higher `max_peers` takes less internal RAM.

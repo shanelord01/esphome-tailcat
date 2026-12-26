@@ -63,7 +63,7 @@
  * s_wg_tx_lock (state lock) covers a peer's keypairs (next/curr/prev), its
  * endpoint (ip/port, connect_ip/connect_port), its valid flag and the
  * handshake-control fields (send_handshake, last_initiation_tx,
- * handshake_attempts, active). Every
+ * handshake_attempts, active, last_session_millis). Every
  * keypair mutation (add_new_keypair via wireguard_start_session,
  * keypair_update, keypair_destroy, peer init and the wipe on remove) takes it,
  * and so does the TX path from keypair selection to reserving the nonce.
@@ -1417,11 +1417,11 @@ static bool should_send_keepalive(struct wireguard_peer *peer) {
 	return result;
 }
 
-static bool should_destroy_current_keypair(struct wireguard_peer *peer) {
+static bool should_destroy_keypair(struct wireguard_keypair *keypair) {
 	bool result = false;
-	if (peer->curr_keypair.valid &&
-			(wireguard_expired(peer->curr_keypair.keypair_millis, REJECT_AFTER_TIME) ||
-			(peer->curr_keypair.sending_counter >= REJECT_AFTER_MESSAGES))
+	if (keypair->valid &&
+			(wireguard_expired(keypair->keypair_millis, REJECT_AFTER_TIME) ||
+			(keypair->sending_counter >= REJECT_AFTER_MESSAGES))
 		) {
 		result = true;
 	}
@@ -1430,7 +1430,9 @@ static bool should_destroy_current_keypair(struct wireguard_peer *peer) {
 
 static bool should_reset_peer(struct wireguard_peer *peer) {
 	bool result = false;
-	if (peer->curr_keypair.valid && (wireguard_expired(peer->curr_keypair.keypair_millis, REJECT_AFTER_TIME * 3))) {
+	// esphome-tailcat: counted from the last new session (WireGuard paper, 6.3). The current
+	// keypair is gone long before this, after REJECT_AFTER_TIME.
+	if ((peer->last_session_millis != 0) && wireguard_expired(peer->last_session_millis, REJECT_AFTER_TIME * 3)) {
 		result = true;
 	}
 	return result;
@@ -1444,21 +1446,38 @@ static bool wireguardif_service_peer(struct wireguard_device *device, struct wir
 	bool has_keys;
 
 	wg_state_lock();
-	// Do we need to rekey / send a handshake?
-	if (should_reset_peer(peer)) {
-		// Nothing back for too long - we should wipe out all crypto state
-		keypair_destroy(&peer->next_keypair);
-		keypair_destroy(&peer->curr_keypair);
-		keypair_destroy(&peer->prev_keypair);
-		// TODO: Also destroy handshake?
-
-		// Revert back to default IP/port if these were altered
-		peer->ip = peer->connect_ip;
-		peer->port = peer->connect_port;
+	bool reset = should_reset_peer(peer);
+	wg_state_unlock();
+	if (reset) {
+		// esphome-tailcat: nothing back for too long, so all crypto state goes, the handshake
+		// included. The handshake needs the hs lock too, and hs comes before tx, so the test is
+		// made again: a session may have started in between.
+		wg_hs_lock();
+		wg_state_lock();
+		if (should_reset_peer(peer)) {
+			keypair_destroy(&peer->next_keypair);
+			keypair_destroy(&peer->curr_keypair);
+			keypair_destroy(&peer->prev_keypair);
+			crypto_zero(&peer->handshake, sizeof(peer->handshake));
+			peer->last_session_millis = 0;
+			// The endpoint stays: ml_wg_mgr owns it. connect_ip is the last direct path found
+			// and may be long dead, and going back to it would take the peer off the relay.
+		}
+		wg_state_unlock();
+		wg_hs_unlock();
 	}
-	if (should_destroy_current_keypair(peer)) {
-		// Destroy current keypair
+
+	wg_state_lock();
+	// Do we need to rekey / send a handshake?
+	// esphome-tailcat: every keypair that can no longer send or receive goes, not only the current one
+	if (should_destroy_keypair(&peer->curr_keypair)) {
 		keypair_destroy(&peer->curr_keypair);
+	}
+	if (should_destroy_keypair(&peer->prev_keypair)) {
+		keypair_destroy(&peer->prev_keypair);
+	}
+	if (should_destroy_keypair(&peer->next_keypair)) {
+		keypair_destroy(&peer->next_keypair);
 	}
 	keepalive = should_send_keepalive(peer);
 	initiate = should_send_initiation(peer);
@@ -1597,6 +1616,7 @@ err_t wireguardif_init(struct netif *netif) {
 
 						result = ERR_OK;
 					} else {
+						crypto_zero(device, sizeof(struct wireguard_device));   // esphome-tailcat: it may hold the private key
 						mem_free(device);
 						device = NULL;
 						result = ERR_ARG;
@@ -1644,6 +1664,7 @@ err_t wireguardif_init(struct netif *netif) {
 
 								result = ERR_OK;
 							} else {
+								crypto_zero(device, sizeof(struct wireguard_device));
 								mem_free(device);
 								device = NULL;
 								udp_remove(udp);
@@ -1667,6 +1688,9 @@ err_t wireguardif_init(struct netif *netif) {
 	} else {
 		result = ERR_ARG;
 	}
+
+	// esphome-tailcat: the device structure has its own copy of the private key
+	crypto_zero(private_key, sizeof(private_key));
 	return result;
 }
 

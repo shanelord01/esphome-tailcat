@@ -119,6 +119,10 @@ Tailcat server, alone or beside the tailnet when `auth_key` is set. It needs `ps
 | `derp_ipv4` | no | | With `derp_host`: the relay's IPv4 address, written into the address for clients. |
 | `derp_port` | no | `443` | With `derp_host`: the relay's HTTPS port. |
 
+In both modes, `wireguard_port` (1024 to 65535) sets the local UDP port for direct connections. Without
+it each device derives its own port, from 49152 up, from its MAC address, so several devices behind one
+router don't compete for the same port. Set it if a firewall rule or port forward needs a known port.
+
 `login_server`, `derp_region` and `netcheck_override` are for the tailnet. Without `auth_key` they apply once a key is entered at run time (the `auth_key` text entity).
 
 Differences from esphome-tailscale:

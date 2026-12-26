@@ -63,7 +63,7 @@ jobs:
         # microlink's own suite, as its CI runs it, against the sources with Tailcat's hooks.
         run: |
           git clone --depth 1 --branch STABLE-2_2_0_RELEASE https://github.com/lwip-tcpip/lwip.git "$RUNNER_TEMP/lwip"
-          git clone --depth 1 --branch v1.7.18 https://github.com/DaveGamble/cJSON.git "$RUNNER_TEMP/cjson"
+          git clone --depth 1 --branch v1.7.19 https://github.com/DaveGamble/cJSON.git "$RUNNER_TEMP/cjson"
           cmake -S microlink/test/host -B "$RUNNER_TEMP/build-host" \
                 -DLWIP_INCLUDE_DIR="$RUNNER_TEMP/lwip/src/include" -DCJSON_DIR="$RUNNER_TEMP/cjson"
           cmake --build "$RUNNER_TEMP/build-host" -j
@@ -86,7 +86,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install ESPHome
-        run: pip install esphome==2026.12.1
+        run: pip install esphome==2026.12.2
 
       - name: Cache ESPHome build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6

@@ -245,12 +245,21 @@ typedef struct {
     struct pbuf *p;
     ip_addr_t dst;
     u16_t port;
+    u16_t src_port;   /* esphome-tailcat */
     err_t result;
     SemaphoreHandle_t done;
 } wg_udp_send_ctx_t;
 
+/* esphome-tailcat: the DISCO socket's port, which a restart or a rebind can change. Never 0: with
+ * that udp_sendto would bind the PCB. */
+static u16_t wg_src_port(const microlink_t *ml) {
+    uint16_t bound = ml->disco_local_port;
+    return bound ? bound : ML_WG_PORT(ml);
+}
+
 static void wg_udp_sendto_in_tcpip(void *arg) {
     wg_udp_send_ctx_t *sctx = (wg_udp_send_ctx_t *)arg;
+    sctx->pcb->local_port = sctx->src_port;   /* esphome-tailcat */
     sctx->result = udp_sendto(sctx->pcb, sctx->p, &sctx->dst, sctx->port);
     xSemaphoreGive(sctx->done);
 }
@@ -258,12 +267,14 @@ static void wg_udp_sendto_in_tcpip(void *arg) {
 /* Shared by the byte-buffer (#28) and zero-copy pbuf (#33)
  * output callbacks: send directly when already on tcpip_thread, otherwise
  * dispatch and wait. Does not consume p. */
-static err_t wg_udp_sendto_any_ctx(struct pbuf *p, const ip_addr_t *dst, u16_t port) {
+static err_t wg_udp_sendto_any_ctx(const microlink_t *ml, struct pbuf *p, const ip_addr_t *dst, u16_t port) {
     if (sys_thread_tcpip(LWIP_CORE_LOCK_QUERY_HOLDER)) {
+        s_wg_output_pcb->local_port = wg_src_port(ml);   /* esphome-tailcat */
         return udp_sendto(s_wg_output_pcb, p, dst, port);
     }
     wg_udp_send_ctx_t sctx = {
         .pcb = s_wg_output_pcb, .p = p, .dst = *dst, .port = port,
+        .src_port = wg_src_port(ml),
         .done = xSemaphoreCreateBinary(),
     };
     if (!sctx.done) return ERR_MEM;
@@ -284,8 +295,8 @@ static err_t wg_udp_sendto_any_ctx(struct pbuf *p, const ip_addr_t *dst, u16_t p
  * synchronous, so the caller's pbuf_free still applies. */
 static err_t wg_udp_output_pbuf_cb(uint32_t dest_ip, uint16_t dest_port,
                                     struct pbuf *q, void *ctx) {
-    (void)ctx;
-    if (!s_wg_output_pcb) return ERR_CONN;
+    const microlink_t *ml = (const microlink_t *)ctx;
+    if (!ml || !s_wg_output_pcb) return ERR_CONN;
 
     ip_addr_t dst;
     IP_SET_TYPE_VAL(dst, IPADDR_TYPE_V4);
@@ -295,7 +306,7 @@ static err_t wg_udp_output_pbuf_cb(uint32_t dest_ip, uint16_t dest_port,
      * #28's thread-safety dispatch (this callback takes precedence over the
      * byte-buffer one, and also runs on the wg_mgr task for handshakes and
      * keepalives). */
-    return wg_udp_sendto_any_ctx(q, &dst, dest_port);
+    return wg_udp_sendto_any_ctx(ml, q, &dst, dest_port);
 }
 
 static err_t wg_udp_output_cb(uint32_t dest_ip, uint16_t dest_port,
@@ -334,7 +345,7 @@ static err_t wg_udp_output_cb(uint32_t dest_ip, uint16_t dest_port,
      * callback while blocked waiting on it) - hence the explicit check
      * rather than always dispatching. pbuf_alloc()/pbuf_free() aren't core
      * state and don't need this - only the actual PCB send does. */
-    err_t err = wg_udp_sendto_any_ctx(p, &dst, dest_port);
+    err_t err = wg_udp_sendto_any_ctx(ml, p, &dst, dest_port);
     pbuf_free(p);
     return err;
 }
@@ -427,10 +438,9 @@ static void wg_output_pcb_create_in_tcpip(void *arg) {
     (void)arg;
     s_wg_output_pcb = udp_new();
     if (s_wg_output_pcb) {
-        /* Set source port to 51820 (matching DISCO socket) WITHOUT calling
-         * udp_bind — avoids registering for input which would steal WG
-         * responses from the DISCO BSD socket. udp_sendto uses local_port. */
-        s_wg_output_pcb->local_port = 51820;
+        /* esphome-tailcat: the source port (the DISCO socket's) is set at each send, see
+         * wg_udp_sendto_any_ctx. Never udp_bind: that registers for input and would
+         * steal WG responses from the DISCO BSD socket. udp_sendto uses local_port. */
         /* DSCP 46 (EF) → WMM AC_VO for low-latency WiFi scheduling */
         s_wg_output_pcb->tos = 0xB8;
     }
@@ -631,7 +641,7 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     /* Prepare init data */
     struct wireguardif_init_data wg_init = {0};
     wg_init.private_key = privkey_b64;
-    wg_init.listen_port = 51820;
+    wg_init.listen_port = wg_src_port(ml);   /* esphome-tailcat */
     wg_init.bind_netif = NULL;
 
     /* Disable internal socket binding (we use magicsock mode) */
@@ -741,7 +751,7 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     }
 
     /* Create raw UDP PCB for WG output (avoids BSD sendto deadlock on TCPIP
-     * thread).  Bind to port 51820 to match the DISCO socket source port. */
+     * thread).  Its source port is that of the DISCO socket. */
     if (!s_wg_output_pcb) {
         /* netif is already linked into netif_list at this
          * point, so it must not be freed on failure; fall through with
@@ -2382,12 +2392,32 @@ static bool tailcat_has_room(const microlink_t *ml) {
     return false;
 }
 
+/* Forgets a client's direct path, so that WireGuard sends to it over the relay again. As
+ * resetClientPathLocked in tailcat.go. */
+static void tailcat_reset_path(microlink_t *ml, int idx) {
+    ml_peer_t *p = &ml->peers[idx];
+    p->has_direct_path = false;
+    p->trust_until_ms = 0;
+    p->best_ip = 0;
+    p->best_port = 0;
+    for (int j = 0; j < MAX_PENDING_PROBES; j++) {   /* no late pong brings it back */
+        if (pending_probes[j].peer_index == idx) pending_probes[j].active = false;
+    }
+    if (ml->wg_netif && p->wg_peer_index >= 0) {
+        ip_addr_t none;
+        ip_addr_set_any(0, &none);
+        wireguardif_set_endpoint((struct netif *)ml->wg_netif, (u8_t)p->wg_peer_index, &none, 0);
+    }
+}
+
 static void tailcat_handle_meow(microlink_t *ml, const ml_rx_packet_t *pkt) {
     static uint64_t log_unlisted_ms, log_full_ms, log_refused_ms;
     uint8_t node_key[32], disco_key[32];
     if (!ml_tc_parse_meow_ping(pkt->data, pkt->len, node_key, disco_key)) {
         return;   /* meowed (a server ignores it) or malformed */
     }
+    uint8_t instance[ML_TC_MEOW_INSTANCE_LEN];
+    ml_tc_parse_meow_instance(pkt->data, pkt->len, instance);
     const uint8_t *src = pkt->src_pubkey;
     if (!ml_tailcat_client_allowed(ml, src)) {
         ML_DIAG("Tailcat join from %02x%02x%02x%02x ignored: not a paired phone", ML_DIAG_K4(src)); /* esphome-tailcat */
@@ -2423,8 +2453,14 @@ static void tailcat_handle_meow(microlink_t *ml, const ml_rx_packet_t *pkt) {
         if (memcmp(p->disco_key, disco_key, 32) != 0) {
             /* A restarted client may bring a new disco key: path discovery needs it. */
             memcpy(p->disco_key, disco_key, 32);
-            p->has_direct_path = false;
-            p->trust_until_ms = 0;
+            tailcat_reset_path(ml, idx);
+        }
+        if (memcmp(p->tc_instance, instance, sizeof(instance)) != 0) {
+            /* A new process with the same keys: the direct path leads to the old one. Until a
+             * new path is found everything goes over the relay, the handshake answer included,
+             * which the client would otherwise wait about 5 s for. */
+            memcpy(p->tc_instance, instance, sizeof(instance));
+            tailcat_reset_path(ml, idx);
         }
         ML_DIAG("Tailcat join from %02x%02x%02x%02x (%s): known phone, answered", ML_DIAG_K4(src), /* esphome-tailcat */
                 p->hostname);
@@ -2487,6 +2523,7 @@ static void tailcat_handle_meow(microlink_t *ml, const ml_rx_packet_t *pkt) {
         if (tailcat_log_ok(&log_refused_ms)) ESP_LOGW(TAG, "Tailcat: WireGuard refused client %s", u.hostname);
         return;
     }
+    memcpy(ml->peers[idx].tc_instance, instance, sizeof(instance));
     ESP_LOGI(TAG, "Tailcat: client %s added", u.hostname);
     ML_DIAG("Tailcat join from %s: phone added as a peer, answered", u.hostname); /* esphome-tailcat */
     tailcat_send_meowed(ml, src);
@@ -2798,6 +2835,13 @@ static void disco_periodic_probes(microlink_t *ml) {
         if (p->has_direct_path && now > p->trust_until_ms) {
             ESP_LOGI(TAG, "Direct path to %s expired, reverting to DERP", p->hostname);
             p->has_direct_path = false;
+            /* esphome-tailcat: the address goes with or without a session. A peer that comes back
+             * over the relay would otherwise be answered at an address it has left. */
+            if (ml->wg_netif) {
+                ip_addr_t none;
+                ip_addr_set_any(0, &none);
+                wireguardif_set_endpoint((struct netif *)ml->wg_netif, (u8_t)p->wg_peer_index, &none, 0);
+            }
 
             /* Only do DERP fallback + re-probe for allowed peers.
              * Non-allowed peers just get their state cleaned above. */

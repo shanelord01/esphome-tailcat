@@ -195,6 +195,13 @@ bool ml_tc_parse_meow_ping(const uint8_t *pkt, size_t len,
     return true;
 }
 
+void ml_tc_parse_meow_instance(const uint8_t *pkt, size_t len, uint8_t out[ML_TC_MEOW_INSTANCE_LEN]) {
+    memset(out, 0, ML_TC_MEOW_INSTANCE_LEN);
+    if (len >= ML_TC_MEOW_PING_LEN + ML_TC_MEOW_INSTANCE_LEN) {
+        memcpy(out, pkt + ML_TC_MEOW_PING_LEN, ML_TC_MEOW_INSTANCE_LEN);
+    }
+}
+
 void ml_tc_encode_meowed(uint8_t out[ML_TC_MEOWED_LEN]) {
     memcpy(out, k_meow_magic, 4);
     out[4] = 0x02;

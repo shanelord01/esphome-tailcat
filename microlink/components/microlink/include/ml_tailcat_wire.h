@@ -26,8 +26,10 @@ extern "C" {
 
 /* Meow messages (disco.go): raw DERP packets, not disco-framed.
  * "meow" + type 0x01 + client node key (32) + client disco key (32): ping, client to server.
+ *   Newer clients append 8 random bytes, the same in every ping of one client process.
  * "meow" + type 0x02: "meowed", the server's acknowledgement. */
 #define ML_TC_MEOW_PING_LEN (4 + 1 + 32 + 32)
+#define ML_TC_MEOW_INSTANCE_LEN 8
 #define ML_TC_MEOWED_LEN    5
 
 /* One embedded DERP node. Strings must be non-empty where noted. */
@@ -65,6 +67,10 @@ bool ml_tc_is_meow(const uint8_t *pkt, size_t len);
  * true. Rejects short packets, other types and an all-zero disco key (as ParseMeowPing). */
 bool ml_tc_parse_meow_ping(const uint8_t *pkt, size_t len,
                            uint8_t node_key[ML_TC_KEY_LEN], uint8_t disco_key[ML_TC_KEY_LEN]);
+
+/* The instance ID of a meow ping that ml_tc_parse_meow_ping accepted, all zero if it has none
+ * (a client older than Tailcat v0.9.0). */
+void ml_tc_parse_meow_instance(const uint8_t *pkt, size_t len, uint8_t out[ML_TC_MEOW_INSTANCE_LEN]);
 
 /* Writes the 5-byte meowed packet. */
 void ml_tc_encode_meowed(uint8_t out[ML_TC_MEOWED_LEN]);

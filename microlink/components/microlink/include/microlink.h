@@ -31,6 +31,10 @@ typedef struct {
     bool enable_stun;           /* Enable STUN endpoint discovery */
     bool enable_disco;          /* Enable DISCO NAT traversal */
     uint8_t max_peers;          /* Max simultaneous peers (default: 16) */
+    /* esphome-tailcat: local UDP port of the WireGuard/DISCO socket, 0 = 51820. Devices behind one
+     * NAT need different ports: with the same one the router gives all but the first another
+     * external port per destination. Not used in zero-copy mode. */
+    uint16_t wg_port;
     int8_t wifi_tx_power_dbm;   /* WiFi TX power in dBm (0 = default 19.5) */
 
     /* Priority peer: guaranteed a WG slot even when peer table is full.

@@ -185,6 +185,7 @@ static void generate_peer_cookie(struct wireguard_device *device, uint8_t *cooki
 		wireguard_blake2s_update(&ctx, source_addr_port, source_length);
 	}
 	wireguard_blake2s_final(&ctx, cookie);
+	crypto_zero(&ctx, sizeof(ctx));
 }
 
 static void wireguard_mac(uint8_t *dst, const void *message, size_t len, const uint8_t *key, size_t keylen) {
@@ -192,11 +193,12 @@ static void wireguard_mac(uint8_t *dst, const void *message, size_t len, const u
 }
 
 static void wireguard_mac_key(uint8_t *key, const uint8_t *public_key, const uint8_t *label, size_t label_len) {
-	blake2s_ctx ctx;
-	blake2s_init(&ctx, WIREGUARD_SESSION_KEY_LEN, NULL, 0);
-	blake2s_update(&ctx, label, label_len);
-	blake2s_update(&ctx, public_key, WIREGUARD_PUBLIC_KEY_LEN);
-	blake2s_final(&ctx, key);
+	wireguard_blake2s_ctx ctx;
+	wireguard_blake2s_init(&ctx, WIREGUARD_HASH_LEN, NULL, 0);
+	wireguard_blake2s_update(&ctx, label, label_len);
+	wireguard_blake2s_update(&ctx, public_key, WIREGUARD_PUBLIC_KEY_LEN);
+	wireguard_blake2s_final(&ctx, key);
+	crypto_zero(&ctx, sizeof(ctx));
 }
 
 static void wireguard_mix_hash(uint8_t *hash, const uint8_t *src, size_t src_len) {
@@ -205,6 +207,7 @@ static void wireguard_mix_hash(uint8_t *hash, const uint8_t *src, size_t src_len
 	wireguard_blake2s_update(&ctx, hash, WIREGUARD_HASH_LEN);
 	wireguard_blake2s_update(&ctx, src, src_len);
 	wireguard_blake2s_final(&ctx, hash);
+	crypto_zero(&ctx, sizeof(ctx));
 }
 
 static void wireguard_hmac(uint8_t *digest, const uint8_t *key, size_t key_len, const uint8_t *text, size_t text_len) {
@@ -221,6 +224,7 @@ static void wireguard_hmac(uint8_t *digest, const uint8_t *key, size_t key_len, 
 		wireguard_blake2s_init(&tctx, WIREGUARD_HASH_LEN, NULL, 0);
 		wireguard_blake2s_update(&tctx, key, key_len);
 		wireguard_blake2s_final(&tctx, tk);
+		crypto_zero(&tctx, sizeof(tctx));
 		key = tk;
 		key_len = WIREGUARD_HASH_LEN;
 	}
@@ -252,6 +256,12 @@ static void wireguard_hmac(uint8_t *digest, const uint8_t *key, size_t key_len, 
 	wireguard_blake2s_update(&ctx, k_opad, WIREGUARD_BLAKE2S_BLOCK_SIZE); // start with outer pad
 	wireguard_blake2s_update(&ctx, digest, WIREGUARD_HASH_LEN); // then results of 1st hash
 	wireguard_blake2s_final(&ctx, digest); // finish up 2nd pass
+
+	// esphome-tailcat: the pads, the shortened key and the hash contexts here are key material
+	crypto_zero(k_ipad, sizeof(k_ipad));
+	crypto_zero(k_opad, sizeof(k_opad));
+	crypto_zero(tk, sizeof(tk));
+	crypto_zero(&ctx, sizeof(ctx));
 }
 
 static void wireguard_kdf1(uint8_t *tau1, const uint8_t *chaining_key, const uint8_t *data, size_t data_len) {
@@ -480,7 +490,8 @@ void wireguard_start_session(struct wireguard_peer *peer, bool initiator) {
 	new_keypair.local_index = handshake->local_index;
 	new_keypair.remote_index = handshake->remote_index;
 
-	new_keypair.keypair_millis = wireguard_sys_now();
+	peer->last_session_millis = wireguard_sys_now();
+	new_keypair.keypair_millis = peer->last_session_millis;
 	new_keypair.sending_valid = true;
 	new_keypair.receiving_valid = true;
 
@@ -671,7 +682,6 @@ bool wireguard_process_handshake_response(struct wireguard_device *device, struc
 	uint8_t chaining_key[WIREGUARD_HASH_LEN];
 	uint8_t e[WIREGUARD_PUBLIC_KEY_LEN];
 	uint8_t ephemeral_private[WIREGUARD_PUBLIC_KEY_LEN];
-	uint8_t static_private[WIREGUARD_PUBLIC_KEY_LEN];
 	uint8_t preshared_key[WIREGUARD_SESSION_KEY_LEN];
 	uint8_t dh_calculation[WIREGUARD_PUBLIC_KEY_LEN];
 	uint8_t tau[WIREGUARD_PUBLIC_KEY_LEN];
@@ -747,7 +757,6 @@ bool wireguard_process_handshake_response(struct wireguard_device *device, struc
 	crypto_zero(hash, sizeof(hash));
 	crypto_zero(chaining_key, sizeof(chaining_key));
 	crypto_zero(ephemeral_private, sizeof(ephemeral_private));
-	crypto_zero(static_private, sizeof(static_private));
 	crypto_zero(preshared_key, sizeof(preshared_key));
 	crypto_zero(tau, sizeof(tau));
 
@@ -1096,8 +1105,8 @@ bool wireguard_base64_decode(const char *str, uint8_t *out, size_t *outlen) {
 			// This is '=' padding at end of string - decrease the number of bytes to write
 			bits = 0;
 			byte_count--;
-			if (byte_count < 0) {
-				// Too much padding!
+			if (byte_count < 1) {
+				// esphome-tailcat: too much padding. A block holds at most two '=', so at least one byte
 				result = false;
 				break;
 			}

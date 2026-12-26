@@ -470,6 +470,86 @@ static void test_unauthenticated_packet_changes_nothing(void) {
 	CHECK(device_endpoint_is(&SERVER_ADDR, SERVER_PORT));
 }
 
+/* esphome-tailcat: keys end after REJECT_AFTER_TIME, and nine minutes after the last session
+ * everything else of it goes too. */
+static void test_old_session_is_wiped(void) {
+	static const struct wireguard_handshake no_handshake;
+	struct wireguard_peer *peer = server_on_device();
+	struct wireguard_peer *back = NULL;
+	int x;
+
+	for (x = 0; x < WIREGUARD_MAX_PEERS; x++) {
+		if (server_side.dev->peers[x].valid) back = &server_side.dev->peers[x];
+	}
+	REQUIRE(back != NULL);
+
+	/* The server roams, so that the device has a learned address to give up */
+	server_sends_data();
+	deliver(&device_side, server_side.wire, server_side.wire_len, &ROAMED_ADDR, ROAMED_PORT);
+	REQUIRE(device_endpoint_is(&ROAMED_ADDR, ROAMED_PORT));
+	REQUIRE(peer->curr_keypair.valid && back->curr_keypair.valid);
+	peer->prev_keypair = peer->curr_keypair;   /* as after a rekey */
+	back->next_keypair = back->curr_keypair;   /* as a session never confirmed */
+
+	clock_ms += REJECT_AFTER_TIME * 1000 + 1000;
+	wireguardif_periodic(&device_side.netif);
+	wireguardif_periodic(&server_side.netif);
+	CHECK(!peer->curr_keypair.valid && !peer->prev_keypair.valid && !peer->next_keypair.valid);
+	CHECK(!back->curr_keypair.valid && !back->prev_keypair.valid && !back->next_keypair.valid);
+	CHECK(peer->last_session_millis != 0);
+	CHECK(device_endpoint_is(&ROAMED_ADDR, ROAMED_PORT));   /* not reset yet */
+
+	/* The device tries again for a while and nobody answers */
+	for (x = 0; x < 2 * REJECT_AFTER_TIME; x++) {
+		clock_ms += 1000;
+		wireguardif_periodic(&device_side.netif);
+		wireguardif_periodic(&server_side.netif);
+	}
+	CHECK(peer->last_session_millis == 0 && back->last_session_millis == 0);
+	CHECK(memcmp(&peer->handshake, &no_handshake, sizeof(no_handshake)) == 0);
+	CHECK(device_endpoint_is(&ROAMED_ADDR, ROAMED_PORT));   /* the endpoint is ml_wg_mgr's to change */
+	CHECK(ip_addr_cmp(&back->ip, &DEVICE_ADDR) && back->port == DEVICE_PORT);
+
+	/* A new session still starts, and the reset happened only once */
+	REQUIRE(wireguardif_connect(&device_side.netif, server_index_on_device) == ERR_OK);
+	REQUIRE(device_side.wire[0] == MESSAGE_HANDSHAKE_INITIATION);
+	deliver(&server_side, device_side.wire, device_side.wire_len, &DEVICE_ADDR, DEVICE_PORT);
+	REQUIRE(server_side.wire[0] == MESSAGE_HANDSHAKE_RESPONSE);
+	deliver(&device_side, server_side.wire, server_side.wire_len, &SERVER_ADDR, SERVER_PORT);
+	deliver(&server_side, device_side.wire, device_side.wire_len, &DEVICE_ADDR, DEVICE_PORT);
+	wireguardif_periodic(&device_side.netif);
+	wireguardif_periodic(&server_side.netif);
+	CHECK(peer->curr_keypair.valid && back->curr_keypair.valid);
+}
+
+/* A peer moved to the relay after its direct path died stays there when its old session is wiped. */
+static void test_wipe_keeps_the_relay(void) {
+	struct wireguard_peer *peer = server_on_device();
+	int x;
+
+	server_sends_data();
+	REQUIRE(peer->last_session_millis != 0);
+	REQUIRE(wireguardif_set_endpoint(&device_side.netif, server_index_on_device, &ROAMED_ADDR, ROAMED_PORT) == ERR_OK);
+	wireguardif_connect_derp(&device_side.netif, server_index_on_device);
+	CHECK(ip_addr_isany(&peer->ip) && peer->port == 0);
+	for (x = 0; x < 4 * REJECT_AFTER_TIME; x++) {
+		clock_ms += 1000;
+		wireguardif_periodic(&device_side.netif);
+	}
+	CHECK(peer->last_session_millis == 0);
+	CHECK(ip_addr_isany(&peer->ip) && peer->port == 0);
+}
+
+static void test_base64_padding(void) {
+	uint8_t out[4];
+	size_t len = sizeof(out);
+	CHECK(wireguard_base64_decode("QQ==", out, &len) && len == 1 && out[0] == 'A');
+	len = sizeof(out);
+	CHECK(!wireguard_base64_decode("Q===", out, &len));
+	len = sizeof(out);
+	CHECK(!wireguard_base64_decode("====", out, &len));
+}
+
 int main(void) {
 	IP_ADDR4(&DEVICE_ADDR, 192, 168, 1, 10);
 	IP_ADDR4(&SERVER_ADDR, 203, 0, 113, 5);
@@ -481,6 +561,9 @@ int main(void) {
 	test_fresh_packet_still_roams();
 	test_replayed_keepalive_changes_nothing();
 	test_unauthenticated_packet_changes_nothing();
+	test_old_session_is_wiped();
+	test_wipe_keeps_the_relay();
+	test_base64_padding();
 
 	wireguardif_shutdown(&device_side.netif);
 	wireguardif_free(&device_side.netif);

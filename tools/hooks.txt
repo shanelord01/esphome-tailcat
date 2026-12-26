@@ -2,23 +2,27 @@
 # path  markers  [text that must stay]
 # markers: how many 'esphome-tailcat' comments the file has. A rebase that drops a hook drops
 # its comment, and tools/check_hooks.py fails. Update the count when a hook is added or removed.
-components/tailscale/__init__.py  4
+components/tailscale/__init__.py  5
 components/tailscale/binary_sensor.py  1
 components/tailscale/button.py  3
-components/tailscale/tailscale.cpp  24
-components/tailscale/tailscale.h  11
+components/tailscale/tailscale.cpp  28
+components/tailscale/tailscale.h  14
 components/tailscale/text_sensor.py  1
-microlink/components/microlink/components/wireguard_lwip/src/wireguard.c  4
-microlink/components/microlink/components/wireguard_lwip/src/wireguard.h  6
-microlink/components/microlink/components/wireguard_lwip/src/wireguardif.c  15
+microlink/components/microlink/components/wireguard_lwip/src/wireguard.c  6
+microlink/components/microlink/components/wireguard_lwip/src/wireguard.h  7
+microlink/components/microlink/components/wireguard_lwip/src/wireguardif.c  20
 microlink/components/microlink/components/wireguard_lwip/src/wireguardif.h  3
 microlink/components/microlink/components/wireguard_lwip/src/wireguard-platform-esp32.c  2  ts_load_legacy_base()
-microlink/components/microlink/include/microlink.h  11
-microlink/components/microlink/include/microlink_internal.h  18
-microlink/components/microlink/src/microlink.c  19  ml->key_renew.restart
-microlink/components/microlink/src/ml_coord.c  51  ml_key_renew_expired(ml)
+microlink/components/microlink/components/wireguard_lwip/src/crypto/refc/blake2s.c  2
+microlink/components/microlink/components/wireguard_lwip/src/crypto/refc/chacha20.c  1
+microlink/components/microlink/components/wireguard_lwip/src/crypto/refc/chacha20poly1305.c  1
+microlink/components/microlink/components/wireguard_lwip/src/crypto/refc/x25519.c  1
+microlink/components/microlink/include/microlink.h  12
+microlink/components/microlink/include/microlink_internal.h  21
+microlink/components/microlink/src/microlink.c  23  ml->key_renew.restart
+microlink/components/microlink/src/ml_coord.c  56  ml_key_renew_expired(ml)
 microlink/components/microlink/src/ml_derp.c  46
-microlink/components/microlink/src/ml_wg_mgr.c  62  ml_tailcat_accept_endpoints(ml
+microlink/components/microlink/src/ml_wg_mgr.c  69  ml_tailcat_accept_endpoints(ml
 microlink/components/microlink/src/ml_net_io.c  3
 microlink/components/microlink/src/nacl_box.c  7
 microlink/components/microlink/src/ml_filter.c  9
